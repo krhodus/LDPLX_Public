@@ -113,7 +113,7 @@ PluginInfo = {
   Version = "1.0.4",
   BuildVersion = "1.0.4.0",
   Id = "74473a18-a4a9-453b-8e44-e7eaaa11f650",
-  Author = "K. Rhodus",
+  Author = "K. Rhodus // Light Show Network",
   Description = "Discovers, controls and monitors Shelly 1PM relays and Shelly Plugs (Gen1 - Gen4)",
   ShowDebug = true,
 }

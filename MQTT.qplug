@@ -10,7 +10,7 @@ PluginInfo = {
   Version = "1.0.0",
   BuildVersion = "1.0.0.0",
   Id = "6f1c2a8e-4b7d-4e9a-9c3f-2d8b5e7a1f04",
-  Author = "Kevin",
+  Author = "K. Rhodus // Light Show Network",
   Description = "MQTT 3.1.1 client: subscribe and publish over TCP with QoS 0/1/2, LWT, auth and auto-reconnect",
   ShowDebug = true,
 }

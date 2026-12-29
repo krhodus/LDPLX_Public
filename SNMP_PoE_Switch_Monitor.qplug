@@ -1,0 +1,1037 @@
+--[[
+SNMP PoE Switch Monitor
+Created by K. Rhodus
+
+Monitors basic switch information (Name, Description, Uptime, Location) via SNMP v2c,
+plus per-port link status, port uptime, and PoE admin state with PoE on/off control.
+
+Supported switch models (selected on the Setup page):
+  Netgear GS110TPv2  - PoE via Netgear private copy of POWER-ETHERNET-MIB (1.3.6.1.4.1.4526.11.16)
+  Netgear GS110TPv3  - PoE via standard POWER-ETHERNET-MIB (1.3.6.1.2.1.105)
+  Netgear GS418TPP   - PoE via standard POWER-ETHERNET-MIB (1.3.6.1.2.1.105), firmware 7.0.0.31 MIBs
+  Cisco IOS          - PoE via CISCO-POWER-ETHERNET-EXT-MIB (1.3.6.1.4.1.9.9.402), ifIndex auto-discovered
+  Cisco IOS-XE       - PoE via CISCO-POWER-ETHERNET-EXT-MIB (1.3.6.1.4.1.9.9.402), ifIndex auto-discovered
+
+Version History:
+1.0.0 - Initial Build. Split from the "POE Rebooter with PIN Inputs" script; status
+        monitoring / auto-reboot logic moves to a separate plugin.
+1.0.1 - Confirmed Netgear GS110TPv2 / v3 PoE OIDs. Replaced generic Cisco profile with
+        Cisco IOS and Cisco IOS-XE profiles using CISCO-POWER-ETHERNET-EXT-MIB.
+        Added ifIndex auto-discovery (ifDescr scan), Stack Member and First ifIndex
+        override on the Setup page.
+1.0.2 - Added Start Port (Cisco) to monitor a range of switch ports (e.g. 8 ports starting
+        at port 10 on a 48-port switch). Port labels on the Control page now show the
+        actual switch port number.
+1.0.3 - Added per-port PoE Reset trigger: PoE off, wait 30 s, PoE on.
+1.0.4 - Added Netgear GS418TPP model.
+1.0.5 - Polling is staggered one port at a time instead of every OID at once.
+        An OID must miss 3 consecutive polls before Status reports it; switch
+        Fault requires 3 consecutive polls with no responses. Discovery scan slowed.
+1.0.6 - Added per-port connected MAC address (Q-BRIDGE-MIB FDB walk via getNextRequest).
+        MAC table is read on demand (Refresh MACs button), once communication is first
+        established, and 2 polls after any port's link goes from down to up.
+        Fixed uptime parsing for the Core's "d:h:mm:ss.cc" TimeTicks format.
+        Stripped surrounding quotes from string values (Name / Description / Location).
+1.0.7 - Added "Port N MACs" output listing every MAC address learned on the port, comma
+        separated ("Port N MAC" still shows the first one and a count).
+]]--
+
+PluginInfo = {
+  Name = "Network~SNMP PoE Switch Monitor",
+  Version = "1.0.7",
+  BuildVersion = "1.0.7.0",
+  Id = "d8b51818-a6bd-48a2-9b17-cf609c2a2b49",
+  Author = "K. Rhodus // Light Show Network",
+  Description = "SNMP v2c switch monitor with per-port link, uptime and PoE control",
+  ShowDebug = true,
+}
+
+-----------------------------------------------------------------------------------------------------------------------------------------
+--      Design-Time Globals      --
+-----------------------------------------------------------------------------------------------------------------------------------------
+SwitchModels = {"Netgear GS110TPv2", "Netgear GS110TPv3", "Netgear GS418TPP", "Cisco IOS", "Cisco IOS-XE"}
+PageNames = {"Control", "Setup"}
+PortsPerColumn = 12
+PoEResetTime = 30   -- seconds PoE stays off during a port reset
+
+Colors = {
+  White = {255, 255, 255},
+  Black = {0, 0, 0},
+  Group = {235, 238, 242},
+  Header = {0, 122, 163},
+  LED = {0, 200, 0},
+  PoE = {255, 170, 0},
+}
+
+-----------------------------------------------------------------------------------------------------------------------------------------
+--      Plugin Definition      --
+-----------------------------------------------------------------------------------------------------------------------------------------
+function GetColor(props)
+  return {0, 122, 163}
+end
+
+function GetPrettyName(props)
+  return "SNMP PoE Switch Monitor\nv" .. PluginInfo.Version
+end
+
+function GetPages(props)
+  local pages = {}
+  for _, name in ipairs(PageNames) do
+    table.insert(pages, {name = name})
+  end
+  return pages
+end
+
+function GetProperties()
+  return {
+    {Name = "Port Count", Type = "integer", Min = 1, Max = 52, Value = 8},
+    {Name = "Debug Print", Type = "enum", Choices = {"None", "Tx/Rx", "All"}, Value = "None"},
+  }
+end
+
+function RectifyProperties(props)
+  return props
+end
+
+function GetComponents(props)
+  return {}
+end
+
+function GetControls(props)
+  local ctrls = {}
+
+  -- Setup
+  table.insert(ctrls, {Name = "IPAddress", ControlType = "Text", Count = 1, UserPin = true, PinStyle = "Both"})
+  table.insert(ctrls, {Name = "Community", ControlType = "Text", Count = 1, UserPin = true, PinStyle = "Both"})
+  table.insert(ctrls, {Name = "SwitchModel", ControlType = "Text", Count = 1, UserPin = true, PinStyle = "Both"})
+  table.insert(ctrls, {Name = "StackMember", ControlType = "Knob", ControlUnit = "Integer", Min = 1, Max = 16, DefaultValue = 1, Count = 1, UserPin = true, PinStyle = "Both"})
+  table.insert(ctrls, {Name = "StartPort", ControlType = "Knob", ControlUnit = "Integer", Min = 1, Max = 96, DefaultValue = 1, Count = 1, UserPin = true, PinStyle = "Both"})
+  table.insert(ctrls, {Name = "FirstIfIndex", ControlType = "Text", Count = 1, UserPin = true, PinStyle = "Both"})
+  table.insert(ctrls, {Name = "PollInterval", ControlType = "Knob", ControlUnit = "Seconds", Min = 5, Max = 300, DefaultValue = 30, Count = 1, UserPin = true, PinStyle = "Both"})
+  table.insert(ctrls, {Name = "Status", ControlType = "Indicator", IndicatorType = "Status", Count = 1, UserPin = true, PinStyle = "Output"})
+
+  -- Switch information
+  table.insert(ctrls, {Name = "RefreshMACs", ControlType = "Button", ButtonType = "Trigger", Count = 1, UserPin = true, PinStyle = "Input"})
+  table.insert(ctrls, {Name = "MACStatus", ControlType = "Indicator", IndicatorType = "Text", Count = 1, UserPin = true, PinStyle = "Output"})
+  for _, name in ipairs({"SystemName", "SystemDescription", "SystemLocation", "SystemUptime"}) do
+    table.insert(ctrls, {Name = name, ControlType = "Indicator", IndicatorType = "Text", Count = 1, UserPin = true, PinStyle = "Output"})
+  end
+
+  -- Per-port controls (individually named so Port Count = 1 still works)
+  for i = 1, props["Port Count"].Value do
+    table.insert(ctrls, {Name = "Port " .. i .. " Number", ControlType = "Indicator", IndicatorType = "Text", Count = 1, UserPin = true, PinStyle = "Output"})
+    table.insert(ctrls, {Name = "Port " .. i .. " Link", ControlType = "Indicator", IndicatorType = "Led", Count = 1, UserPin = true, PinStyle = "Output"})
+    table.insert(ctrls, {Name = "Port " .. i .. " Uptime", ControlType = "Indicator", IndicatorType = "Text", Count = 1, UserPin = true, PinStyle = "Output"})
+    table.insert(ctrls, {Name = "Port " .. i .. " PoE", ControlType = "Button", ButtonType = "Toggle", Count = 1, UserPin = true, PinStyle = "Both"})
+    table.insert(ctrls, {Name = "Port " .. i .. " Reset", ControlType = "Button", ButtonType = "Trigger", Count = 1, UserPin = true, PinStyle = "Input"})
+    table.insert(ctrls, {Name = "Port " .. i .. " MAC", ControlType = "Indicator", IndicatorType = "Text", Count = 1, UserPin = true, PinStyle = "Output"})
+    table.insert(ctrls, {Name = "Port " .. i .. " MACs", ControlType = "Indicator", IndicatorType = "Text", Count = 1, UserPin = true, PinStyle = "Output"})
+  end
+
+  return ctrls
+end
+
+function GetControlLayout(props)
+  local layout = {}
+  local graphics = {}
+  local CurrentPage = PageNames[props["page_index"].Value]
+  local portCount = props["Port Count"].Value
+
+  local function Label(text, x, y, w, h, align, size)
+    table.insert(graphics, {Type = "Label", Text = text, Position = {x, y}, Size = {w, h}, FontSize = size or 12, HTextAlign = align or "Right"})
+  end
+
+  local function Group(text, x, y, w, h)
+    table.insert(graphics, {Type = "GroupBox", Text = text, Fill = Colors.Group, StrokeWidth = 1, CornerRadius = 8, HTextAlign = "Left", FontSize = 12, Position = {x, y}, Size = {w, h}})
+  end
+
+  if CurrentPage == "Control" then
+    local cols = math.ceil(portCount / PortsPerColumn)
+    local rows = math.min(portCount, PortsPerColumn)
+    local colW, colGap = 618, 12
+    local width = math.max(16 + cols * colW + (cols - 1) * colGap, 440)
+
+    -- Switch Information
+    Group("Switch Information", 0, 0, width, 136)
+    local infoRows = {
+      {"Name", "SystemName"},
+      {"Description", "SystemDescription"},
+      {"Location", "SystemLocation"},
+      {"Uptime", "SystemUptime"},
+    }
+    for r, item in ipairs(infoRows) do
+      local y = 4 + r * 20 + (r - 1) * 2
+      Label(item[1] .. ":", 8, y, 84, 20)
+      layout[item[2]] = {PrettyName = "Switch~" .. item[1], Style = "Text", Position = {96, y}, Size = {width - 104, 20}, FontSize = 11, HTextAlign = "Left"}
+    end
+
+    -- Ports
+    Label("MAC Table:", 8, 110, 84, 20)
+    layout["RefreshMACs"] = {PrettyName = "Switch~Refresh MACs", Style = "Button", ButtonStyle = "Trigger", Legend = "Refresh MACs", Color = Colors.Header, Position = {96, 110}, Size = {100, 20}, FontSize = 11}
+    layout["MACStatus"] = {PrettyName = "Switch~MAC Status", Style = "Text", Position = {200, 110}, Size = {width - 208, 20}, FontSize = 11, HTextAlign = "Left"}
+
+    local py = 144
+    local pHeight = 24 + 20 + rows * 22 + 8
+    Group("Ports", 0, py, width, pHeight)
+
+    for c = 1, cols do
+      local cx = 8 + (c - 1) * (colW + colGap)
+      Label("Port", cx, py + 22, 44, 18, "Center")
+      Label("Link", cx + 46, py + 22, 24, 18, "Center")
+      Label("Uptime", cx + 74, py + 22, 110, 18, "Center")
+      Label("PoE", cx + 190, py + 22, 50, 18, "Center")
+      Label("Reset", cx + 244, py + 22, 50, 18, "Center")
+      Label("MAC", cx + 300, py + 22, 130, 18, "Center")
+      Label("All MACs", cx + 434, py + 22, 180, 18, "Center")
+    end
+
+    for i = 1, portCount do
+      local c = math.floor((i - 1) / PortsPerColumn)
+      local r = (i - 1) % PortsPerColumn
+      local cx = 8 + c * (colW + colGap)
+      local y = py + 44 + r * 22
+      layout["Port " .. i .. " Number"] = {PrettyName = "Ports~Port " .. i .. "~Switch Port", Style = "Text", Position = {cx, y}, Size = {44, 20}, FontSize = 11}
+      layout["Port " .. i .. " Link"] = {PrettyName = "Ports~Port " .. i .. "~Link", Style = "Led", Color = Colors.LED, Position = {cx + 50, y + 2}, Size = {16, 16}}
+      layout["Port " .. i .. " Uptime"] = {PrettyName = "Ports~Port " .. i .. "~Uptime", Style = "Text", Position = {cx + 74, y}, Size = {110, 20}, FontSize = 11}
+      layout["Port " .. i .. " PoE"] = {PrettyName = "Ports~Port " .. i .. "~PoE Enable", Style = "Button", ButtonStyle = "Toggle", Legend = "PoE", Color = Colors.PoE, Position = {cx + 190, y}, Size = {50, 20}, FontSize = 11}
+      layout["Port " .. i .. " Reset"] = {PrettyName = "Ports~Port " .. i .. "~PoE Reset", Style = "Button", ButtonStyle = "Trigger", Legend = "Reset", Color = Colors.PoE, Position = {cx + 244, y}, Size = {50, 20}, FontSize = 11}
+      layout["Port " .. i .. " MAC"] = {PrettyName = "Ports~Port " .. i .. "~MAC", Style = "Text", Position = {cx + 300, y}, Size = {130, 20}, FontSize = 10}
+      layout["Port " .. i .. " MACs"] = {PrettyName = "Ports~Port " .. i .. "~All MACs", Style = "Text", Position = {cx + 434, y}, Size = {180, 20}, FontSize = 10, HTextAlign = "Left"}
+    end
+
+  elseif CurrentPage == "Setup" then
+    Group("Connection", 0, 0, 328, 136)
+    local connRows = {
+      {"IP Address", "IPAddress", "Setup~IP Address", "Text"},
+      {"Community", "Community", "Setup~Community", "Text"},
+      {"Switch Model", "SwitchModel", "Setup~Switch Model", "ComboBox"},
+      {"Poll Interval", "PollInterval", "Setup~Poll Interval", "Text"},
+    }
+    for r, item in ipairs(connRows) do
+      local y = r * 24
+      Label(item[1] .. ":", 8, y, 100, 20)
+      layout[item[2]] = {PrettyName = item[3], Style = item[4], Position = {112, y}, Size = {208, 20}, FontSize = 12}
+    end
+
+    Group("Cisco", 0, 144, 328, 116)
+    Label("Stack Member:", 8, 168, 100, 20)
+    layout["StackMember"] = {PrettyName = "Setup~Cisco~Stack Member", Style = "Text", Position = {112, 168}, Size = {208, 20}, FontSize = 12}
+    Label("Start Port:", 8, 192, 100, 20)
+    layout["StartPort"] = {PrettyName = "Setup~Cisco~Start Port", Style = "Text", Position = {112, 192}, Size = {208, 20}, FontSize = 12}
+    Label("First ifIndex:", 8, 216, 100, 20)
+    layout["FirstIfIndex"] = {PrettyName = "Setup~Cisco~First ifIndex", Style = "Text", Position = {112, 216}, Size = {208, 20}, FontSize = 12}
+    Label("First ifIndex = ifIndex of Start Port; blank = auto-discover", 8, 238, 312, 16, "Center", 10)
+
+    Group("Status", 0, 268, 328, 52)
+    layout["Status"] = {PrettyName = "Setup~Status", Style = "Text", Position = {8, 290}, Size = {312, 24}, FontSize = 11}
+    Label("v" .. PluginInfo.Version, 0, 324, 328, 16, "Right")
+  end
+
+  return layout, graphics
+end
+
+-----------------------------------------------------------------------------------------------------------------------------------------
+--      Runtime      --
+-----------------------------------------------------------------------------------------------------------------------------------------
+if Controls then
+
+  PortCount = Properties["Port Count"].Value
+  DebugLevel = Properties["Debug Print"].Value
+
+  -----------------------------------------------------------------------------------------------------------------------------------------
+  --      Switch Profiles      --
+  --  PoEOID(port, member) : PoE admin OID for a front-panel port
+  --  PoEOn / PoEOff       : integer written to turn PoE on / off
+  --  PoEIsOn(value)       : interpret a polled PoE value
+  --  Discover             : ifIndex must be discovered by scanning ifDescr (else ifIndex = port)
+  --  ScanRange(member)    : candidate ifIndex values to scan
+  --  MatchName(descr)     : returns member, port, type from an ifDescr string (or nil)
+  -----------------------------------------------------------------------------------------------------------------------------------------
+  function CiscoStackedName(descr)
+    -- e.g. GigabitEthernet1/0/5, TwoGigabitEthernet2/0/12, FastEthernet1/0/3 (uplink modules X/1/Y are excluded)
+    local ifType, member, port = descr:match("^(%a*Ethernet)(%d+)/0/(%d+)$")
+    if ifType then return tonumber(member), tonumber(port), ifType end
+    return nil
+  end
+
+  SwitchProfiles = {
+    ["Netgear GS110TPv2"] = {
+      -- Netgear private copy of POWER-ETHERNET-MIB pethPsePortAdminEnable: ng700smartswitch(4526.11).16.1.1.1.3.<group>.<port>
+      PoEOID = function(port, member) return "iso.3.6.1.4.1.4526.11.16.1.1.1.3.1." .. port end,
+      PoEOn = 1, PoEOff = 2,                                     -- TruthValue true(1) / false(2)
+      PoEIsOn = function(v) return v == 1 end,
+      Discover = false,
+    },
+    ["Netgear GS110TPv3"] = {
+      -- Standard POWER-ETHERNET-MIB pethPsePortAdminEnable: 1.3.6.1.2.1.105.1.1.1.3.<group>.<port>
+      PoEOID = function(port, member) return "iso.3.6.1.2.1.105.1.1.1.3.1." .. port end,
+      PoEOn = 1, PoEOff = 2,
+      PoEIsOn = function(v) return v == 1 end,
+      Discover = false,
+    },
+    ["Netgear GS418TPP"] = {
+      -- Standard POWER-ETHERNET-MIB pethPsePortAdminEnable (rooted at mib-2 105 in the v7.0.0.31 MIBs)
+      PoEOID = function(port, member) return "iso.3.6.1.2.1.105.1.1.1.3.1." .. port end,
+      PoEOn = 1, PoEOff = 2,
+      PoEIsOn = function(v) return v == 1 end,
+      Discover = false,
+    },
+    ["Cisco IOS"] = {
+      -- CISCO-POWER-ETHERNET-EXT-MIB cpeExtPsePortEnable: 1.3.6.1.4.1.9.9.402.1.2.1.1.<group = stack member>.<port>
+      PoEOID = function(port, member) return "iso.3.6.1.4.1.9.9.402.1.2.1.1." .. member .. "." .. port end,
+      PoEOn = 1, PoEOff = 4,                                     -- auto(1) / disable(4)
+      PoEIsOn = function(v) return v == 1 or v == 2 or v == 3 end, -- auto / static / limit
+      Discover = true,
+      ScanRange = function(member, first, last)
+        local list = {}
+        for i = first, last do
+          table.insert(list, 10000 + member * 100 + i)        -- 2960/3750 style: Gi1/0/1 = 10101
+          table.insert(list, 10000 + i)                       -- 2960 FastEthernet0/1 = 10001
+        end
+        for i = 1, last + 64 do table.insert(list, i) end     -- small-index platforms (e.g. 3560CX)
+        return list
+      end,
+      MatchName = function(descr)
+        local member, port, ifType = CiscoStackedName(descr)
+        if member then return member, port, ifType end
+        local t, p = descr:match("^(%a*Ethernet)0/(%d+)$")     -- non-stackable: GigabitEthernet0/5 -> member 1
+        if t then return 1, tonumber(p), t end
+        return nil
+      end,
+    },
+    ["Cisco IOS-XE"] = {
+      PoEOID = function(port, member) return "iso.3.6.1.4.1.9.9.402.1.2.1.1." .. member .. "." .. port end,
+      PoEOn = 1, PoEOff = 4,
+      PoEIsOn = function(v) return v == 1 or v == 2 or v == 3 end,
+      Discover = true,
+      ScanRange = function(member, first, last)
+        local list = {}
+        for i = 1, member * 100 + last do table.insert(list, i) end -- Cat9k/3850: Gi1/0/1 is typically a low index
+        return list
+      end,
+      MatchName = function(descr) return CiscoStackedName(descr) end, -- GigabitEthernet0/0 (mgmt) is ignored
+    },
+  }
+  SwitchProfiles["Cisco"] = SwitchProfiles["Cisco IOS-XE"]  -- 1.0.0 designs saved with "Cisco"
+
+  -----------------------------------------------------------------------------------------------------------------------------------------
+  --      Runtime Globals      --
+  -----------------------------------------------------------------------------------------------------------------------------------------
+  OIDMap = {}            -- [normalized OID] = {Request = oid, Handler = function(value)}
+  PollList = {}          -- ordered list of OIDs to poll
+  PollGroups = {}        -- [1] = system OIDs, [port + 1] = that port's OIDs; one group sent per PollSpacing
+  PollToken = 0
+  NoResponsePolls = 0
+  PollSpacing = 0.5      -- seconds between poll groups (scaled down if the poll interval is too short)
+  MissThreshold = 3      -- consecutive missed polls before an error is reported
+  PoEOIDs = {}           -- [port] = PoE admin OID
+  IfIndexMap = {}        -- [port] = ifIndex
+  PortData = {}          -- [port] = {LinkUp, LastChange, LastChangeRaw}
+  SysUptimeTicks = nil
+  ResponsesThisPoll = 0
+  FirstPoll = true
+  MissingPorts = {}
+
+  Discovery = {State = "Idle", Found = {}, Queue = {}, Responses = 0, Token = 0}
+  DiscoveryBatchSize = 10
+  DiscoveryBatchDelay = 0.5
+  DiscoverySettleTime = 3
+
+  Session = SNMPSession.New(SNMP.SessionType.v2c)
+  PollTimer = Timer.New()
+  DiscoveryTimer = Timer.New()
+
+  -----------------------------------------------------------------------------------------------------------------------------------------
+  --      Helpers      --
+  -----------------------------------------------------------------------------------------------------------------------------------------
+  function Debug(level, msg)
+    if DebugLevel == "All" or (DebugLevel == "Tx/Rx" and level == "TxRx") then
+      print(msg)
+    end
+  end
+
+  function SetStatus(code, text)
+    Controls.Status.Value = code
+    Controls.Status.String = text or ""
+  end
+
+  function GetProfile()
+    return SwitchProfiles[Controls.SwitchModel.String] or SwitchProfiles[SwitchModels[1]]
+  end
+
+  function GetMember()
+    return math.floor(Controls.StackMember.Value)
+  end
+
+  -- Switch port number for plugin port 1 (Cisco only; Netgear always starts at 1)
+  function GetStartPort()
+    if not GetProfile().Discover then return 1 end
+    return math.floor(Controls.StartPort.Value)
+  end
+
+  function SwitchPort(port)
+    return GetStartPort() + port - 1
+  end
+
+  function GetFirstIfIndex()
+    local s = Controls.FirstIfIndex.String:gsub("%s", "")
+    return tonumber(s)  -- nil (blank / "auto") = auto-discover
+  end
+
+  function NormalizeOID(oid)
+    local s = tostring(oid or "")
+    s = s:gsub("^%.", "")
+    s = s:gsub("^iso%.", "1.")
+    return s
+  end
+
+  function ToInt(value)
+    return tonumber(tostring(value or ""):match("%-?%d+"))
+  end
+
+  -- Strip surrounding quotes the Core leaves on string values ("SCOTTIE-SWITCH" -> SCOTTIE-SWITCH)
+  function Unquote(value)
+    local v = tostring(value or "")
+    local inner = v:match('^"(.*)"$')
+    return inner or v
+  end
+
+  -- Accepts raw ticks ("123456"), "(123456) 0:20:34.56", "6:9:30:13.00" (Core format d:h:mm:ss.cc),
+  -- "5 days, 3:04:05.00" or "3:04:05.00"; returns hundredths of a second
+  function ParseTicks(value)
+    local v = tostring(value or "")
+    local n = tonumber(v)
+    if n then return n end
+    n = v:match("%((%d+)%)")
+    if n then return tonumber(n) end
+    local d, h, m, s, cs = v:match("^%s*(%d+):(%d+):(%d+):(%d+)%.?(%d*)")
+    if not d then
+      d, h, m, s, cs = v:match("(%d+)%s*[Dd]ays?,?%s*(%d+):(%d+):(%d+)%.?(%d*)")
+    end
+    if not d then
+      d = "0"
+      h, m, s, cs = v:match("(%d+):(%d+):(%d+)%.?(%d*)")
+    end
+    if h then
+      return ((((tonumber(d) * 24 + tonumber(h)) * 60 + tonumber(m)) * 60 + tonumber(s)) * 100) + (tonumber(cs) or 0)
+    end
+    return nil
+  end
+
+  function FormatTicks(ticks)
+    local secs = math.floor(ticks / 100)
+    local d = math.floor(secs / 86400)
+    local h = math.floor((secs % 86400) / 3600)
+    local m = math.floor((secs % 3600) / 60)
+    local s = secs % 60
+    return string.format("%dd %02d:%02d:%02d", d, h, m, s)
+  end
+
+  function UpdatePortUptime(port)
+    local p = PortData[port]
+    local ctl = Controls["Port " .. port .. " Uptime"]
+    if p.LinkUp == false then
+      ctl.String = "Link Down"
+    elseif p.LastChange and SysUptimeTicks then
+      ctl.String = FormatTicks(math.max(SysUptimeTicks - p.LastChange, 0))
+    elseif p.LastChangeRaw then
+      ctl.String = p.LastChangeRaw
+    end
+  end
+
+  function ClearDisplays()
+    Controls.SystemName.String = ""
+    Controls.SystemDescription.String = ""
+    Controls.SystemLocation.String = ""
+    Controls.SystemUptime.String = ""
+    SysUptimeTicks = nil
+    for i = 1, PortCount do
+      PortData[i] = {}
+      Controls["Port " .. i .. " Link"].Boolean = false
+      Controls["Port " .. i .. " Uptime"].String = ""
+      Controls["Port " .. i .. " PoE"].Boolean = false
+      Controls["Port " .. i .. " MAC"].String = ""
+      Controls["Port " .. i .. " MACs"].String = ""
+    end
+    Controls.MACStatus.String = ""
+  end
+
+  function UpdateSetupState()
+    local cisco = GetProfile().Discover
+    Controls.StackMember.IsDisabled = not cisco
+    Controls.FirstIfIndex.IsDisabled = not cisco
+    Controls.StartPort.IsDisabled = not cisco
+    for i = 1, PortCount do
+      Controls["Port " .. i .. " Number"].String = tostring(SwitchPort(i))
+    end
+  end
+
+  function MissingText()
+    if #MissingPorts == 0 then return nil end
+    return "Port(s) " .. table.concat(MissingPorts, ",") .. " not found on switch"
+  end
+
+  -----------------------------------------------------------------------------------------------------------------------------------------
+  --      ifIndex Mapping / Discovery      --
+  --  Q-SYS SNMP has no GetNext/walk, so Cisco ports are found by GET-scanning ifDescr (1.3.6.1.2.1.2.2.1.2.<ifIndex>)
+  --  across the index ranges each OS uses, then matching interface names to the selected stack member.
+  -----------------------------------------------------------------------------------------------------------------------------------------
+  function BuildStaticIfIndexMap()
+    IfIndexMap = {}
+    MissingPorts = {}
+    local first = GetFirstIfIndex()
+    for i = 1, PortCount do
+      IfIndexMap[i] = (GetProfile().Discover and first) and (first + i - 1) or i
+    end
+  end
+
+  function StartDiscovery()
+    local profile = GetProfile()
+    Discovery.Token = Discovery.Token + 1
+    Discovery.State = "Running"
+    Discovery.Found = {}
+    Discovery.Responses = 0
+    Discovery.Queue = {}
+    local seen = {}
+    for _, idx in ipairs(profile.ScanRange(GetMember(), SwitchPort(1), SwitchPort(PortCount))) do
+      if not seen[idx] then
+        seen[idx] = true
+        table.insert(Discovery.Queue, idx)
+      end
+    end
+    SetStatus(5, "Discovering interfaces (" .. #Discovery.Queue .. " indexes)")
+    Debug("All", "Discovery: scanning " .. #Discovery.Queue .. " ifIndex values")
+    SendDiscoveryBatch(Discovery.Token)
+  end
+
+  function SendDiscoveryBatch(token)
+    if token ~= Discovery.Token then return end
+    for _ = 1, DiscoveryBatchSize do
+      local idx = table.remove(Discovery.Queue, 1)
+      if not idx then break end
+      Session:getRequest("iso.3.6.1.2.1.2.2.1.2." .. idx, OnSNMPResponse)
+    end
+    if #Discovery.Queue > 0 then
+      Timer.CallAfter(function() SendDiscoveryBatch(token) end, DiscoveryBatchDelay)
+    else
+      Timer.CallAfter(function() FinishDiscovery(token) end, DiscoverySettleTime)
+    end
+  end
+
+  function OnDiscoveryResponse(ifIndex, descr)
+    Discovery.Responses = Discovery.Responses + 1
+    local member, port, ifType = GetProfile().MatchName(descr)
+    Debug("All", "Discovery: ifIndex " .. ifIndex .. " = " .. descr)
+    local pluginPort = port and (port - GetStartPort() + 1)
+    if member == GetMember() and pluginPort and pluginPort >= 1 and pluginPort <= PortCount then
+      Discovery.Found[ifType] = Discovery.Found[ifType] or {}
+      Discovery.Found[ifType][pluginPort] = ifIndex
+    end
+  end
+
+  function FinishDiscovery(token)
+    if token ~= Discovery.Token then return end
+
+    if Discovery.Responses == 0 then
+      Discovery.State = "Idle"   -- retried on next poll
+      NoResponsePolls = NoResponsePolls + 1
+      if NoResponsePolls >= MissThreshold then
+        SetStatus(2, "No response from " .. Controls.IPAddress.String)
+      end
+      return
+    end
+
+    -- If several interface types match (e.g. Fa0/x access + Gi0/x uplinks), use the type with the most ports
+    local bestType, bestCount = nil, 0
+    for ifType, ports in pairs(Discovery.Found) do
+      local n = 0
+      for _ in pairs(ports) do n = n + 1 end
+      if n > bestCount then bestType, bestCount = ifType, n end
+    end
+
+    IfIndexMap = {}
+    MissingPorts = {}
+    for i = 1, PortCount do
+      IfIndexMap[i] = bestType and Discovery.Found[bestType][i] or nil
+      if not IfIndexMap[i] then table.insert(MissingPorts, SwitchPort(i)) end
+      Debug("TxRx", "Port " .. i .. " (switch port " .. SwitchPort(i) .. ") -> ifIndex " .. tostring(IfIndexMap[i]) .. " (" .. tostring(bestType) .. ")")
+    end
+
+    Discovery.State = "Done"
+    NoResponsePolls = 0
+    BuildOIDs()
+    FirstPoll = true
+    Poll()
+  end
+
+  -----------------------------------------------------------------------------------------------------------------------------------------
+  --      OID Setup      --
+  -----------------------------------------------------------------------------------------------------------------------------------------
+  function AddOID(oid, name, group, handler)
+    OIDMap[NormalizeOID(oid)] = {Request = oid, Name = name, Handler = handler, Answered = false, Misses = 0}
+    table.insert(PollList, oid)
+    PollGroups[group] = PollGroups[group] or {}
+    table.insert(PollGroups[group], oid)
+  end
+
+  function BuildOIDs()
+    OIDMap = {}
+    PollList = {}
+    PollGroups = {}
+    PoEOIDs = {}
+    local profile = GetProfile()
+    local member = GetMember()
+
+    -- System group (SNMPv2-MIB)
+    AddOID("iso.3.6.1.2.1.1.1.0", "Description", 1, function(v) Controls.SystemDescription.String = v end)
+    AddOID("iso.3.6.1.2.1.1.3.0", "Uptime", 1, function(v)
+      SysUptimeTicks = ParseTicks(v)
+      Controls.SystemUptime.String = SysUptimeTicks and FormatTicks(SysUptimeTicks) or v
+      for i = 1, PortCount do UpdatePortUptime(i) end
+    end)
+    AddOID("iso.3.6.1.2.1.1.5.0", "Name", 1, function(v) Controls.SystemName.String = v end)
+    AddOID("iso.3.6.1.2.1.1.6.0", "Location", 1, function(v) Controls.SystemLocation.String = v end)
+
+    -- Ports
+    for i = 1, PortCount do
+      local port = i
+      local ifIdx = IfIndexMap[port]
+      local label = "Port " .. SwitchPort(port)
+
+      if ifIdx then
+        -- ifOperStatus: 1 = up, 2 = down
+        AddOID("iso.3.6.1.2.1.2.2.1.8." .. ifIdx, label .. " Link", port + 1, function(v)
+          local wasUp = PortData[port].LinkUp
+          PortData[port].LinkUp = (ToInt(v) == 1)
+          Controls["Port " .. port .. " Link"].Boolean = PortData[port].LinkUp
+          if wasUp == false and PortData[port].LinkUp then
+            Debug("TxRx", label .. " link up - MAC refresh in " .. MacLinkUpDelayPolls .. " poll(s)")
+            MacRescanCountdown = MacLinkUpDelayPolls
+          elseif wasUp and not PortData[port].LinkUp then
+            SetPortMACs(port, {})   -- device gone; clear stale MAC
+          end
+          UpdatePortUptime(port)
+        end)
+
+        -- ifLastChange: sysUpTime at last link change; port uptime = sysUpTime - ifLastChange
+        AddOID("iso.3.6.1.2.1.2.2.1.9." .. ifIdx, label .. " Uptime", port + 1, function(v)
+          PortData[port].LastChange = ParseTicks(v)
+          PortData[port].LastChangeRaw = v
+          UpdatePortUptime(port)
+        end)
+      else
+        Controls["Port " .. port .. " Uptime"].String = "Not Found"
+      end
+
+      -- PoE admin state (indexed by PoE group / port number, not ifIndex)
+      PoEOIDs[port] = profile.PoEOID(SwitchPort(port), member)
+      AddOID(PoEOIDs[port], label .. " PoE", port + 1, function(v)
+        Controls["Port " .. port .. " PoE"].Boolean = profile.PoEIsOn(ToInt(v))
+      end)
+    end
+  end
+
+  -----------------------------------------------------------------------------------------------------------------------------------------
+  --      Connected MAC Addresses      --
+  --  Walks (getNextRequest, one request outstanding at a time):
+  --    1. BRIDGE-MIB dot1dBasePortIfIndex  1.3.6.1.2.1.17.1.4.1.2.<bridgePort> = ifIndex
+  --    2. Q-BRIDGE-MIB dot1qTpFdbPort      1.3.6.1.2.1.17.7.1.2.2.1.2.<fdbId>.<6 MAC octets> = bridgePort
+  --  Not run on every poll (traffic): manual button, first contact, and MacLinkUpDelayPolls after a link comes up.
+  -----------------------------------------------------------------------------------------------------------------------------------------
+  MacWalkTables = {
+    {Name = "BasePort", Prefix = "1.3.6.1.2.1.17.1.4.1.2"},
+    {Name = "Fdb", Prefix = "1.3.6.1.2.1.17.7.1.2.2.1.2"},
+  }
+  MacWalk = {Active = false, Token = 0, Pending = false}
+  MacWalkSpacing = 0.1     -- seconds between walk requests
+  MacWalkTimeout = 3       -- seconds to wait for a walk reply before retrying
+  MacWalkRetries = 3
+  MacWalkMaxSteps = 4000   -- safety cap
+  MacLinkUpDelayPolls = 2  -- polls to wait after a link-up before reading the MAC table
+  MacRescanCountdown = 0
+  MacInitialDone = false
+
+  function FormatMAC(octets)
+    local parts = {}
+    for _, o in ipairs(octets) do table.insert(parts, string.format("%02X", tonumber(o))) end
+    return table.concat(parts, ":")
+  end
+
+  function SetPortMACs(port, macs)
+    Controls["Port " .. port .. " MACs"].String = table.concat(macs, ", ")
+    local ctl = Controls["Port " .. port .. " MAC"]
+    if #macs == 0 then
+      ctl.String = ""
+    elseif #macs == 1 then
+      ctl.String = macs[1]
+    else
+      ctl.String = macs[1] .. " (+" .. (#macs - 1) .. ")"
+    end
+  end
+
+  function CancelMacWalk()
+    MacWalk.Token = MacWalk.Token + 1
+    MacWalk.Active = false
+    MacWalk.Pending = false
+  end
+
+  function StartMacWalk(reason)
+    if Controls.IPAddress.String == "" or Discovery.State == "Running" then return end
+    local ok, fn = pcall(function() return Session.getNextRequest end)
+    if not ok or type(fn) ~= "function" then   -- undocumented API: not present on every Core firmware
+      Controls.MACStatus.String = "MAC lookup not supported (no getNextRequest on this firmware)"
+      return
+    end
+    if MacWalk.Active then
+      MacWalk.Pending = true   -- run again when the current walk finishes
+      return
+    end
+    MacWalk.Token = MacWalk.Token + 1
+    MacWalk.Active = true
+    MacWalk.Pending = false
+    MacWalk.Table = 1
+    MacWalk.CurrentOID = MacWalkTables[1].Prefix
+    MacWalk.Steps = 0
+    MacWalk.Retries = 0
+    MacWalk.BasePorts = {}   -- [bridgePort] = ifIndex
+    MacWalk.Entries = {}     -- {bridgePort, mac}
+    Controls.MACStatus.String = "Reading MAC table..."
+    Debug("TxRx", "MAC walk started (" .. tostring(reason) .. ")")
+    SendMacWalk()
+  end
+
+  function SendMacWalk()
+    local token = MacWalk.Token
+    local oid = MacWalk.CurrentOID
+    MacWalk.Steps = MacWalk.Steps + 1
+    Debug("All", "Tx GETNEXT " .. oid)
+    Session:getNextRequest(oid, OnSNMPResponse)
+    -- Watchdog: retry this step if no reply arrives (covers timeouts and lost packets)
+    Timer.CallAfter(function()
+      if token ~= MacWalk.Token or not MacWalk.Active or MacWalk.CurrentOID ~= oid or MacWalk.Steps ~= MacWalk.LastSentSteps then return end
+      if MacWalk.Retries < MacWalkRetries then
+        MacWalk.Retries = MacWalk.Retries + 1
+        Debug("TxRx", "MAC walk retry " .. MacWalk.Retries .. " at " .. oid)
+        MacWalk.Steps = MacWalk.Steps - 1
+        SendMacWalk()
+      else
+        CancelMacWalk()
+        Controls.MACStatus.String = "MAC read failed (no response) " .. os.date("%H:%M:%S")
+      end
+    end, MacWalkTimeout)
+    MacWalk.LastSentSteps = MacWalk.Steps
+  end
+
+  -- Returns true if the response belonged to the walk
+  function OnMacWalkResponse(oid, value)
+    local tbl = MacWalkTables[MacWalk.Table]
+    local inTable = oid:sub(1, #tbl.Prefix + 1) == tbl.Prefix .. "."
+    local isPolled = OIDMap[oid] ~= nil or oid:match("^1%.3%.6%.1%.2%.1%.2%.2%.1%.2%.") ~= nil
+    if not inTable and isPolled then return false end   -- a normal poll reply, not ours
+
+    MacWalk.Retries = 0
+    if inTable and oid ~= MacWalk.CurrentOID then
+      local suffix = oid:sub(#tbl.Prefix + 2)
+      if tbl.Name == "BasePort" then
+        MacWalk.BasePorts[tonumber(suffix)] = ToInt(value)
+      else
+        local nums = {}
+        for n in suffix:gmatch("%d+") do table.insert(nums, n) end
+        if #nums >= 7 then
+          local mac = FormatMAC({nums[#nums - 5], nums[#nums - 4], nums[#nums - 3], nums[#nums - 2], nums[#nums - 1], nums[#nums]})
+          table.insert(MacWalk.Entries, {BridgePort = ToInt(value), MAC = mac, FdbId = tonumber(nums[1])})
+        end
+      end
+      MacWalk.CurrentOID = oid
+      if MacWalk.Steps < MacWalkMaxSteps then
+        local token = MacWalk.Token
+        Timer.CallAfter(function() if token == MacWalk.Token and MacWalk.Active then SendMacWalk() end end, MacWalkSpacing)
+        return true
+      end
+    end
+
+    -- Left the table (or end of MIB / safety cap): move to the next table or finish
+    if MacWalk.Table < #MacWalkTables then
+      MacWalk.Table = MacWalk.Table + 1
+      MacWalk.CurrentOID = MacWalkTables[MacWalk.Table].Prefix
+      local token = MacWalk.Token
+      Timer.CallAfter(function() if token == MacWalk.Token and MacWalk.Active then SendMacWalk() end end, MacWalkSpacing)
+    else
+      FinishMacWalk()
+    end
+    return true
+  end
+
+  function FinishMacWalk()
+    MacWalk.Active = false
+    MacWalk.Token = MacWalk.Token + 1   -- stop watchdog
+
+    -- ifIndex -> plugin port
+    local portByIfIndex = {}
+    for i = 1, PortCount do
+      if IfIndexMap[i] then portByIfIndex[IfIndexMap[i]] = i end
+    end
+    local haveBasePorts = next(MacWalk.BasePorts) ~= nil
+
+    local perPort, total = {}, 0
+    for i = 1, PortCount do perPort[i] = {} end
+    for _, e in ipairs(MacWalk.Entries) do
+      local ifIndex = haveBasePorts and MacWalk.BasePorts[e.BridgePort] or e.BridgePort   -- bridge port 0 = switch itself
+      local port = ifIndex and portByIfIndex[ifIndex]
+      if port then
+        local dup = false
+        for _, m in ipairs(perPort[port]) do if m == e.MAC then dup = true end end
+        if not dup then
+          table.insert(perPort[port], e.MAC)
+          total = total + 1
+          Debug("TxRx", "Port " .. SwitchPort(port) .. " MAC " .. e.MAC .. " (VLAN/FDB " .. tostring(e.FdbId) .. ")")
+        end
+      end
+    end
+    for i = 1, PortCount do SetPortMACs(i, perPort[i]) end
+
+    Controls.MACStatus.String = total .. " MAC(s) on monitored ports - " .. os.date("%H:%M:%S")
+    Debug("TxRx", "MAC walk done: " .. #MacWalk.Entries .. " FDB entries, " .. total .. " on monitored ports")
+    if MacWalk.Pending then StartMacWalk("queued") end
+  end
+
+  -----------------------------------------------------------------------------------------------------------------------------------------
+  --      SNMP Handling      --
+  -----------------------------------------------------------------------------------------------------------------------------------------
+  function OnSNMPResponse(response)
+    if response.Error and response.Error ~= "" then
+      Debug("TxRx", "SNMP Error: " .. tostring(response.Error) .. " (" .. tostring(response.OID) .. ")")
+      return
+    end
+
+    local oid = NormalizeOID(response.OID)
+    local value = Unquote(response.Value)
+
+    -- MAC table walk (getNextRequest) responses
+    if MacWalk.Active and OnMacWalkResponse(oid, value) then return end
+
+    -- Discovery (ifDescr) responses
+    local discIdx = oid:match("^1%.3%.6%.1%.2%.1%.2%.2%.1%.2%.(%d+)$")
+    if discIdx then
+      if Discovery.State == "Running" then OnDiscoveryResponse(tonumber(discIdx), value) end
+      return
+    end
+
+    local entry = OIDMap[oid]
+    if not entry then
+      Debug("All", "Unmatched OID: " .. tostring(response.OID))
+      return
+    end
+
+    Debug("TxRx", "Rx " .. tostring(response.OID) .. " = " .. value)
+    ResponsesThisPoll = ResponsesThisPoll + 1
+    entry.Answered = true
+    entry.Misses = 0
+    if not MacInitialDone then   -- first contact with the switch: read MAC table once this poll has gone out
+      MacInitialDone = true
+      Timer.CallAfter(function() StartMacWalk("initial") end, 5)
+    end
+    if Controls.Status.Value ~= 0 then   -- clear errors as soon as replies come back
+      NoResponsePolls = 0
+      UpdateStatus()
+    end
+
+    entry.Handler(value)
+  end
+
+  -- Individual errors are only logged; Status is driven by missed responses (see EvaluatePoll)
+  Session.ErrorHandler = function(response)
+    Debug("TxRx", "SNMP Error: " .. tostring(response.Error))
+  end
+
+  function Poll()
+    if Controls.IPAddress.String == "" then return end
+
+    if GetProfile().Discover and not GetFirstIfIndex() and Discovery.State ~= "Done" then
+      if Discovery.State == "Idle" then StartDiscovery() end
+      return
+    end
+
+    if not FirstPoll then EvaluatePoll() end
+    FirstPoll = false
+    ResponsesThisPoll = 0
+
+    -- Send one group (system, then each port) per spacing step, finishing within 80% of the poll interval
+    PollToken = PollToken + 1
+    local spacing = math.min(PollSpacing, (Controls.PollInterval.Value * 0.8) / math.max(#PollGroups, 1))
+    SendPollGroup(PollToken, 1, spacing)
+  end
+
+  function SendPollGroup(token, idx, spacing)
+    if token ~= PollToken then return end
+    local group = PollGroups[idx]
+    if not group then return end
+    for _, oid in ipairs(group) do
+      Debug("All", "Tx GET " .. oid)
+      Session:getRequest(oid, OnSNMPResponse)
+    end
+    if PollGroups[idx + 1] then
+      Timer.CallAfter(function() SendPollGroup(token, idx + 1, spacing) end, spacing)
+    end
+  end
+
+  -- Called at the start of each poll to score the previous one
+  function EvaluatePoll()
+    if MacRescanCountdown > 0 then
+      MacRescanCountdown = MacRescanCountdown - 1
+      if MacRescanCountdown == 0 then StartMacWalk("link up") end
+    end
+    if ResponsesThisPoll == 0 then
+      NoResponsePolls = NoResponsePolls + 1
+    else
+      NoResponsePolls = 0
+    end
+    for _, oid in ipairs(PollList) do
+      local e = OIDMap[NormalizeOID(oid)]
+      if e.Answered then e.Misses = 0 else e.Misses = e.Misses + 1 end
+      e.Answered = false
+      if e.Misses > 0 then Debug("TxRx", "Missed " .. e.Name .. " (" .. e.Misses .. "/" .. MissThreshold .. ")") end
+    end
+    UpdateStatus()
+  end
+
+  function UpdateStatus()
+    if NoResponsePolls >= MissThreshold then
+      SetStatus(2, "No response from " .. Controls.IPAddress.String)
+      return
+    elseif NoResponsePolls > 0 then
+      return   -- whole switch silent but under threshold: hold current status instead of blaming individual OIDs
+    end
+    local failed = {}
+    for _, oid in ipairs(PollList) do
+      local e = OIDMap[NormalizeOID(oid)]
+      if e.Misses >= MissThreshold then table.insert(failed, e.Name) end
+    end
+    if #failed > 0 then
+      local list = table.concat(failed, ", ", 1, math.min(#failed, 3))
+      if #failed > 3 then list = list .. " +" .. (#failed - 3) .. " more" end
+      SetStatus(1, "No response: " .. list)
+    elseif MissingText() then
+      SetStatus(1, MissingText())
+    elseif Controls.Status.Value ~= 5 or ResponsesThisPoll > 0 then
+      SetStatus(0, "OK")
+    end
+  end
+
+  PollTimer.EventHandler = Poll
+
+  function Connect()
+    PollTimer:Stop()
+    PollToken = PollToken + 1   -- cancel any staggered poll in progress
+    NoResponsePolls = 0
+    CancelMacWalk()
+    MacInitialDone = false
+    MacRescanCountdown = 0
+    for i = 1, PortCount do CancelReset(i) end   -- don't fire pending resets at a new switch / mapping
+    Discovery.Token = Discovery.Token + 1   -- cancel any discovery in progress
+    Discovery.State = "Idle"
+    ClearDisplays()
+    UpdateSetupState()
+
+    local ip = Controls.IPAddress.String
+    if ip == "" then
+      SetStatus(3, "No IP address")
+      return
+    end
+
+    local community = Controls.Community.String
+    if community == "" then community = "public" end
+
+    Session:setHostName(ip)
+    Session:setCommunity(community)
+    Session:startSession()
+
+    SetStatus(5, "Connecting to " .. ip)
+    FirstPoll = true
+    if not (GetProfile().Discover and not GetFirstIfIndex()) then
+      BuildStaticIfIndexMap()
+      BuildOIDs()
+    end
+    Poll()
+    PollTimer:Start(Controls.PollInterval.Value)
+  end
+
+  -----------------------------------------------------------------------------------------------------------------------------------------
+  --      PoE Control      --
+  -----------------------------------------------------------------------------------------------------------------------------------------
+  function SetPoE(port, state)
+    local oid = PoEOIDs[port]
+    if not oid then return end
+    local profile = GetProfile()
+    local value = state and profile.PoEOn or profile.PoEOff
+    Debug("TxRx", "Tx SET " .. oid .. " = " .. value)
+    Session:setRequest(oid, value, SNMP.SNMPDataType.integer32, OnSNMPResponse)
+    Timer.CallAfter(function() Session:getRequest(oid, OnSNMPResponse) end, 2)  -- confirm the switch accepted it
+  end
+
+  -- PoE reset: off, wait PoEResetTime, on. A new reset or a manual PoE toggle cancels a pending turn-on.
+  ResetTokens = {}
+
+  function CancelReset(port)
+    ResetTokens[port] = (ResetTokens[port] or 0) + 1
+  end
+
+  function ResetPoE(port)
+    if not PoEOIDs[port] then return end
+    CancelReset(port)
+    local token = ResetTokens[port]
+    Debug("TxRx", "Port " .. SwitchPort(port) .. " PoE reset: off for " .. PoEResetTime .. " s")
+    Controls["Port " .. port .. " PoE"].Boolean = false
+    SetPoE(port, false)
+    Timer.CallAfter(function()
+      if ResetTokens[port] ~= token then return end
+      Debug("TxRx", "Port " .. SwitchPort(port) .. " PoE reset: on")
+      Controls["Port " .. port .. " PoE"].Boolean = true
+      SetPoE(port, true)
+    end, PoEResetTime)
+  end
+
+  for i = 1, PortCount do
+    local port = i
+    Controls["Port " .. port .. " PoE"].EventHandler = function(ctl)
+      CancelReset(port)
+      SetPoE(port, ctl.Boolean)
+    end
+    Controls["Port " .. port .. " Reset"].EventHandler = function()
+      ResetPoE(port)
+    end
+  end
+
+  -----------------------------------------------------------------------------------------------------------------------------------------
+  --      Setup Event Handlers      --
+  -----------------------------------------------------------------------------------------------------------------------------------------
+  Controls.IPAddress.EventHandler = Connect
+  Controls.Community.EventHandler = Connect
+  Controls.SwitchModel.EventHandler = Connect
+  Controls.StackMember.EventHandler = Connect
+  Controls.FirstIfIndex.EventHandler = Connect
+  Controls.StartPort.EventHandler = Connect
+  Controls.RefreshMACs.EventHandler = function() StartMacWalk("manual") end
+
+  Controls.PollInterval.EventHandler = function(ctl)
+    PollTimer:Stop()
+    if Controls.IPAddress.String ~= "" then
+      PollTimer:Start(ctl.Value)
+    end
+  end
+
+  -----------------------------------------------------------------------------------------------------------------------------------------
+  --      Startup      --
+  -----------------------------------------------------------------------------------------------------------------------------------------
+  Controls.SwitchModel.Choices = SwitchModels
+  if Controls.SwitchModel.String == "Cisco" then
+    Controls.SwitchModel.String = "Cisco IOS-XE"
+  elseif not SwitchProfiles[Controls.SwitchModel.String] then
+    Controls.SwitchModel.String = SwitchModels[1]
+  end
+
+  for i = 1, PortCount do PortData[i] = {} end
+  Connect()
+
+end
+

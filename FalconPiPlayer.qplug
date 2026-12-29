@@ -31,7 +31,7 @@ PluginInfo = {
   Id = "7f0a6f6e-3a53-4d3b-9a43-00000f500002",
   Description = "Monitor and control a Falcon Pi Player (FPP) over its REST API.",
   ShowDebug = false,
-  Author = "Kevin Rhodus"
+  Author = "K. Rhodus // Light Show Network"
 }
 
 function GetColor(props)

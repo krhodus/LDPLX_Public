@@ -50,7 +50,7 @@ PluginInfo = {
   Version = "1.0.2",
   BuildVersion = "1.0.2.0",
   Id = "20b8f16a-a2f4-4323-86ef-efdd628c56bb",
-  Author = "K. Rhodus",
+  Author = "K. Rhodus // Light Show Network"
   Description = "Monitors Ubiquiti UISP / UNMS device status via the UISP NMS REST API (v2.1).",
 }
 

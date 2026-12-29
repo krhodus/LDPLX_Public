@@ -29,7 +29,7 @@ PluginInfo = {
   Version = "1.0.2",
   BuildVersion = "1.0.2.0",
   Id = "d312d06d-dcdf-488a-8d2c-028a6d56095f",
-  Author = "Kevin",
+  Author = "K. Rhodus // Light Show Network"
   Description = "Real-time traffic level at a lat/long via Azure Maps or Google Maps",
 }
 

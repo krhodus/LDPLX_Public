@@ -1,0 +1,915 @@
+--[[
+House Status Monitor
+Created by K. Rhodus
+
+
+Combines the status of every network device in one house (switches, FPP controllers,
+AirMax radios, access points and other devices) into one status, like the native
+Status Combiner. Each device can be tied to a port on one of the house's switches
+and auto-rebooted with a PoE reset when it faults.
+
+Device sources (picked from the named components in the design):
+  Switch      - SNMP PoE Switch Monitor plugin      (reads "Status", resets "Port N Reset")
+  Controller  - Falcon Pi Player plugin             (reads "Status")
+  AirMax      - Ubiquiti UISP Device Monitor plugin (reads "DevStatus_<n>", name "DevName_<n>")
+  AP          - Ruckus Unleashed AP Monitor plugin  (reads "APStatus_<n>", name "APName_<n>")
+  Power       - Shelly 1PM Controller plugin        (reads "DevStatus_<n>", name "DevName_<n>")
+                Wi-Fi devices: no switch port, no Auto Reboot
+  Other       - any component with a "Status" (or Monitoring Proxy "status") control
+
+Combined status:
+  Worst status of all inputs that are assigned, not disabled and not suppressed.
+  The text lists "Name: message" for every input at that worst level.
+  When every input is OK: "All Devices OK - x Controllers, x APs, x Switches ..."
+
+Auto Reboot (Controllers, APs and Other; needs a Switch + Port). AirMax rows can be assigned
+a Switch + Port for tracking, but never get PoE control:
+  Device goes to Fault (or Missing) -> countdown of Reboot Timeout.
+  Still faulted at 0 -> fires "Port N Reset" on the switch block, then waits Reboot
+  Timeout again for recovery. Still faulted after that -> no retry; the device is
+  marked "Unable to recover device <name>" (Fault) until it reports a non-fault status.
+  If the switch itself is faulted when the reset is due, the reset waits for the switch.
+
+Disable  - ignores the input completely.
+Suppress - ignores the input until it reports OK, then turns itself off (normal mode).
+
+Plugin Status - health of this block: missing named components, missing device
+numbers or reset controls, devices that couldn't be recovered.
+
+Coding rules followed: no top-level locals (globals only at file scope), locals only
+inside functions. Script-side control writes do not fire EventHandlers, so there are
+no re-entrancy guards.
+
+Version History:
+1.0.0 - Initial Build.
+1.0.1 - Fixed "802: Max execution limits exceeded" on large designs. The startup scan no
+        longer reads every component's controls: components are sorted by Type (plugin Id),
+        port / device counts are read only for selected blocks (cached), and the scan runs
+        just after load instead of inside it.
+1.0.2 - AirMax / AP blocks are now probed directly for DevStatus_N / APStatus_N (the
+        GetControls-based device list didn't populate). Device column now lists device
+        names and is wider; the selection is kept by name, so it follows the device if the
+        UISP / Ruckus block reorders its slots. Device lists refresh every 10 s so names
+        appear once those blocks have polled. Switch port counts are probed the same way.
+1.0.3 - Removed Switch / Port / Auto Reboot / Timer / Reboot from AirMax rows. AirMax radios
+        are status-only: the switches can't cycle them, and a PoE off would cut the link
+        needed to turn them back on.
+1.0.4 - AirMax rows get Switch / Port selection back (tracking only). Auto Reboot, Timer and
+        Reboot stay off for AirMax, and FirePortReset refuses any AirMax row.
+1.0.5 - Added Power Controllers (Shelly 1PM Controller plugin, DevStatus_N / DevName_N).
+        Wi-Fi devices: no Switch / Port, no Auto Reboot. New "Power Controllers" property.
+1.0.6 - Power Controllers maximum raised from 16 to 32.
+]]--
+
+PluginInfo = {
+  Name = "Network~House Status Monitor",
+  Version = "1.0.6",
+  BuildVersion = "1.0.6.0",
+  Id = "bebb50ba-2edb-4a53-a8c3-e0cf6cd061ab",
+  Author = "K. Rhodus // Light Show Network"
+  Description = "Combines switch, FPP, AirMax, AP and other device status for a house, with PoE auto reboot",
+  ShowDebug = true,
+}
+
+-----------------------------------------------------------------------------------------------------------------------------------------
+--      Design-Time Globals      --
+-----------------------------------------------------------------------------------------------------------------------------------------
+-- Device categories, in display order. Switches are handled separately.
+Categories = {
+  {Key = "Controller", Prop = "Controllers",    Singular = "Controller", Plural = "Controllers", HasDevNum = false, CanReboot = true, HasPort = true},
+  {Key = "AirMax",     Prop = "AirMax Devices", Singular = "AirMax",     Plural = "AirMax",      HasDevNum = true, CanReboot = false, HasPort = true, StatusFmt = "DevStatus_%d", NameFmt = "DevName_%d", },
+  {Key = "AP",         Prop = "Access Points",  Singular = "AP",         Plural = "APs",         HasDevNum = true, CanReboot = true, HasPort = true, StatusFmt = "APStatus_%d",  NameFmt = "APName_%d",  },
+  {Key = "Power",      Prop = "Power Controllers", Singular = "Power Controller", Plural = "Power Controllers", Short = "Power", HasDevNum = true, CanReboot = false, HasPort = false, StatusFmt = "DevStatus_%d", NameFmt = "DevName_%d"},
+  {Key = "Other",      Prop = "Other Devices",  Singular = "Other",      Plural = "Other",       HasDevNum = false, CanReboot = true, HasPort = true},
+}
+
+SwitchProp = "Switches"
+
+-- Plugin Ids used to filter the Component dropdowns (plugin component Types contain the Id)
+PluginIds = {
+  Switch     = "d8b51818-a6bd-48a2-9b17-cf609c2a2b49",  -- SNMP PoE Switch Monitor
+  Controller = "c9e6f4a2-7b13-4d58-a0e1-2f9c5b3d81a7",  -- Falcon Pi Player
+  AirMax     = "20b8f16a-a2f4-4323-86ef-efdd628c56bb",  -- Ubiquiti UISP Device Monitor
+  AP         = "7c1d4b3e-2f6a-4e8b-9a51-3d0c8e6f2b17",  -- Ruckus Unleashed AP Monitor
+  Power      = "74473a18-a4a9-453b-8e44-e7eaaa11f650",  -- Shelly 1PM Controller
+}
+
+Colors = {
+  White = {255, 255, 255},
+  Group = {235, 238, 242},
+  Header = {0, 122, 163},
+  OK = {0, 200, 0},
+  Compromised = {255, 170, 0},
+  Fault = {220, 0, 0},
+  Auto = {0, 150, 220},
+  Reboot = {200, 60, 60},
+  Disable = {130, 130, 130},
+  Suppress = {200, 140, 0},
+}
+
+-- Control name for an input row ("Switch 1 Status", "AP 3 Port", ...)
+function RowName(key, i, field)
+  return key .. " " .. i .. " " .. field
+end
+
+-----------------------------------------------------------------------------------------------------------------------------------------
+--      Plugin Definition      --
+-----------------------------------------------------------------------------------------------------------------------------------------
+function GetColor(props)
+  return {0, 122, 163}
+end
+
+function GetPrettyName(props)
+  return "House Status Monitor\nv" .. PluginInfo.Version
+end
+
+function GetProperties()
+  return {
+    {Name = SwitchProp,       Type = "integer", Min = 0, Max = 16, Value = 1},
+    {Name = "Controllers",    Type = "integer", Min = 0, Max = 16, Value = 1},
+    {Name = "AirMax Devices", Type = "integer", Min = 0, Max = 16, Value = 1},
+    {Name = "Access Points",  Type = "integer", Min = 0, Max = 16, Value = 1},
+    {Name = "Power Controllers", Type = "integer", Min = 0, Max = 32, Value = 0},
+    {Name = "Other Devices",  Type = "integer", Min = 0, Max = 32, Value = 2},
+    {Name = "Debug Print",    Type = "enum", Choices = {"None", "Basic", "Verbose"}, Value = "None"},
+  }
+end
+
+function RectifyProperties(props)
+  return props
+end
+
+function GetComponents(props)
+  return {}
+end
+
+function GetControls(props)
+  local ctrls = {}
+  local function add(t)
+    t.Count = 1
+    table.insert(ctrls, t)
+  end
+
+  -- Block level
+  add({Name = "CombinedStatus", ControlType = "Indicator", IndicatorType = "Status", UserPin = true, PinStyle = "Output"})
+  add({Name = "OK",             ControlType = "Indicator", IndicatorType = "Led", UserPin = true, PinStyle = "Output"})
+  add({Name = "Compromised",    ControlType = "Indicator", IndicatorType = "Led", UserPin = true, PinStyle = "Output"})
+  add({Name = "Fault",          ControlType = "Indicator", IndicatorType = "Led", UserPin = true, PinStyle = "Output"})
+  add({Name = "PluginStatus",   ControlType = "Indicator", IndicatorType = "Status", UserPin = true, PinStyle = "Output"})
+  add({Name = "RebootTimeout",  ControlType = "Knob", ControlUnit = "Seconds", Min = 10, Max = 3600, DefaultValue = 60, UserPin = true, PinStyle = "Both"})
+  add({Name = "Refresh",        ControlType = "Button", ButtonType = "Trigger", UserPin = true, PinStyle = "Input"})
+
+  -- Switches
+  for i = 1, props[SwitchProp].Value do
+    add({Name = RowName("Switch", i, "Component"), ControlType = "Text", UserPin = true, PinStyle = "Both"})
+    add({Name = RowName("Switch", i, "Status"),    ControlType = "Indicator", IndicatorType = "Status", UserPin = true, PinStyle = "Output"})
+    add({Name = RowName("Switch", i, "Disable"),   ControlType = "Button", ButtonType = "Toggle", UserPin = true, PinStyle = "Both"})
+    add({Name = RowName("Switch", i, "Suppress"),  ControlType = "Button", ButtonType = "Toggle", UserPin = true, PinStyle = "Both"})
+  end
+
+  -- Devices
+  for _, cat in ipairs(Categories) do
+    for i = 1, props[cat.Prop].Value do
+      add({Name = RowName(cat.Key, i, "Component"), ControlType = "Text", UserPin = true, PinStyle = "Both"})
+      if cat.HasDevNum then
+        add({Name = RowName(cat.Key, i, "Device"), ControlType = "Text", UserPin = true, PinStyle = "Both"})
+      end
+      add({Name = RowName(cat.Key, i, "Status"),      ControlType = "Indicator", IndicatorType = "Status", UserPin = true, PinStyle = "Output"})
+      if cat.HasPort then
+        add({Name = RowName(cat.Key, i, "Switch"),      ControlType = "Text", UserPin = true, PinStyle = "Both"})
+        add({Name = RowName(cat.Key, i, "Port"),        ControlType = "Text", UserPin = true, PinStyle = "Both"})
+      end
+      if cat.CanReboot then
+        add({Name = RowName(cat.Key, i, "Auto Reboot"), ControlType = "Button", ButtonType = "Toggle", UserPin = true, PinStyle = "Both"})
+        add({Name = RowName(cat.Key, i, "Timer"),       ControlType = "Indicator", IndicatorType = "Text", UserPin = true, PinStyle = "Output"})
+        add({Name = RowName(cat.Key, i, "Reboot"),      ControlType = "Button", ButtonType = "Trigger", UserPin = true, PinStyle = "Input"})
+      end
+      add({Name = RowName(cat.Key, i, "Disable"),     ControlType = "Button", ButtonType = "Toggle", UserPin = true, PinStyle = "Both"})
+      add({Name = RowName(cat.Key, i, "Suppress"),    ControlType = "Button", ButtonType = "Toggle", UserPin = true, PinStyle = "Both"})
+    end
+  end
+
+  return ctrls
+end
+
+function GetControlLayout(props)
+  local layout = {}
+  local graphics = {}
+  local rowH, rowStep = 20, 22
+
+  -- Column positions shared by switch and device rows
+  local col = {
+    Name = {8, 76}, Component = {88, 150}, Device = {242, 160}, Status = {406, 280},
+    Switch = {690, 130}, Port = {824, 44}, Auto = {872, 40}, Timer = {916, 76},
+    Reboot = {996, 48}, Disable = {1048, 48}, Suppress = {1100, 56},
+  }
+  local width = col.Suppress[1] + col.Suppress[2] + 8
+
+  local function Label(text, x, y, w, h, align, size)
+    table.insert(graphics, {Type = "Label", Text = text, Position = {x, y}, Size = {w, h}, FontSize = size or 11, HTextAlign = align or "Center"})
+  end
+
+  local function Group(text, y, h)
+    table.insert(graphics, {Type = "GroupBox", Text = text, Fill = Colors.Group, StrokeWidth = 1, CornerRadius = 8, HTextAlign = "Left", FontSize = 12, Position = {0, y}, Size = {width, h}})
+  end
+
+  local function Place(name, pretty, c, y, extra)
+    local t = {PrettyName = pretty, Position = {c[1], y}, Size = {c[2], rowH}, FontSize = 11}
+    for k, v in pairs(extra) do t[k] = v end
+    layout[name] = t
+  end
+
+  -- Header
+  table.insert(graphics, {Type = "Header", Text = "House Status Monitor v" .. PluginInfo.Version, Position = {0, 0}, Size = {width, 24}, FontSize = 14, HTextAlign = "Center"})
+
+  -- Status group
+  local y = 28
+  Group("Status", y, 132)
+  Label("Combined", 8, y + 24, 76, 20, "Right", 12)
+  layout["CombinedStatus"] = {PrettyName = "Status~Combined Status", Style = "Text", Position = {88, y + 22}, Size = {width - 96, 48}, FontSize = 12}
+  local ly = y + 76
+  Label("OK", 88, ly, 30, 18, "Right")
+  layout["OK"] = {PrettyName = "Status~OK", Style = "Led", Color = Colors.OK, Position = {122, ly + 1}, Size = {16, 16}}
+  Label("Compromised", 150, ly, 80, 18, "Right")
+  layout["Compromised"] = {PrettyName = "Status~Compromised", Style = "Led", Color = Colors.Compromised, Position = {234, ly + 1}, Size = {16, 16}}
+  Label("Fault", 262, ly, 36, 18, "Right")
+  layout["Fault"] = {PrettyName = "Status~Fault", Style = "Led", Color = Colors.Fault, Position = {302, ly + 1}, Size = {16, 16}}
+  Label("Reboot Timeout", 560, ly, 100, 18, "Right")
+  layout["RebootTimeout"] = {PrettyName = "Setup~Reboot Timeout", Style = "Text", Position = {664, ly - 1}, Size = {80, 20}, FontSize = 11}
+  layout["Refresh"] = {PrettyName = "Setup~Refresh Components", Style = "Button", ButtonStyle = "Trigger", Legend = "Refresh", Position = {width - 88, ly - 1}, Size = {80, 20}, FontSize = 11}
+  Label("Plugin Status", 8, y + 102, 76, 20, "Right")
+  layout["PluginStatus"] = {PrettyName = "Status~Plugin Status", Style = "Text", Position = {88, y + 102}, Size = {width - 96, 22}, FontSize = 11}
+  y = y + 140
+
+  -- Switches
+  local nSw = props[SwitchProp].Value
+  if nSw > 0 then
+    Group("Switches", y, 48 + nSw * rowStep)
+    local hy = y + 22
+    Label("Component", col.Component[1], hy, col.Component[2], 18)
+    Label("Status", col.Status[1], hy, col.Status[2], 18)
+    Label("Disable", col.Disable[1], hy, col.Disable[2], 18)
+    Label("Suppress", col.Suppress[1], hy, col.Suppress[2], 18)
+    for i = 1, nSw do
+      local ry = hy + 20 + (i - 1) * rowStep
+      local p = "Switches~Switch " .. i .. "~"
+      Label("Switch " .. i, col.Name[1], ry, col.Name[2], rowH, "Right")
+      Place(RowName("Switch", i, "Component"), p .. "Component", col.Component, ry, {Style = "ComboBox"})
+      Place(RowName("Switch", i, "Status"), p .. "Status", {col.Device[1], col.Status[1] + col.Status[2] - col.Device[1]}, ry, {Style = "Text"})
+      Place(RowName("Switch", i, "Disable"), p .. "Disable", col.Disable, ry, {Style = "Button", ButtonStyle = "Toggle", Legend = "Disable", Color = Colors.Disable})
+      Place(RowName("Switch", i, "Suppress"), p .. "Suppress", col.Suppress, ry, {Style = "Button", ButtonStyle = "Toggle", Legend = "Suppress", Color = Colors.Suppress})
+    end
+    y = y + 56 + nSw * rowStep
+  end
+
+  -- Device categories
+  for _, cat in ipairs(Categories) do
+    local n = props[cat.Prop].Value
+    if n > 0 then
+      Group(cat.Plural == "Other" and "Other Devices" or cat.Plural, y, 48 + n * rowStep)
+      local hy = y + 22
+      Label("Component", col.Component[1], hy, col.Component[2], 18)
+      if cat.HasDevNum then Label("Device", col.Device[1], hy, col.Device[2], 18) end
+      Label("Status", col.Status[1], hy, col.Status[2], 18)
+      if cat.HasPort then
+        Label("Switch", col.Switch[1], hy, col.Switch[2], 18)
+        Label("Port", col.Port[1], hy, col.Port[2], 18)
+      end
+      if cat.CanReboot then
+        Label("Auto", col.Auto[1], hy, col.Auto[2], 18)
+        Label("Timer", col.Timer[1], hy, col.Timer[2], 18)
+        Label("Reboot", col.Reboot[1], hy, col.Reboot[2], 18)
+      end
+      Label("Disable", col.Disable[1], hy, col.Disable[2], 18)
+      Label("Suppress", col.Suppress[1], hy, col.Suppress[2], 18)
+      for i = 1, n do
+        local ry = hy + 20 + (i - 1) * rowStep
+        local p = cat.Plural .. "~" .. cat.Singular .. " " .. i .. "~"
+        Label((cat.Short or cat.Singular) .. " " .. i, col.Name[1], ry, col.Name[2], rowH, "Right")
+        Place(RowName(cat.Key, i, "Component"), p .. "Component", col.Component, ry, {Style = "ComboBox"})
+        if cat.HasDevNum then
+          Place(RowName(cat.Key, i, "Device"), p .. "Device", col.Device, ry, {Style = "ComboBox"})
+          Place(RowName(cat.Key, i, "Status"), p .. "Status", col.Status, ry, {Style = "Text"})
+        else
+          Place(RowName(cat.Key, i, "Status"), p .. "Status", {col.Device[1], col.Status[1] + col.Status[2] - col.Device[1]}, ry, {Style = "Text"})
+        end
+        if cat.HasPort then
+          Place(RowName(cat.Key, i, "Switch"), p .. "Switch", col.Switch, ry, {Style = "ComboBox"})
+          Place(RowName(cat.Key, i, "Port"), p .. "Port", col.Port, ry, {Style = "ComboBox"})
+        end
+        if cat.CanReboot then
+          Place(RowName(cat.Key, i, "Auto Reboot"), p .. "Auto Reboot", col.Auto, ry, {Style = "Button", ButtonStyle = "Toggle", Legend = "Auto", Color = Colors.Auto})
+          Place(RowName(cat.Key, i, "Timer"), p .. "Reboot Timer", col.Timer, ry, {Style = "Text"})
+          Place(RowName(cat.Key, i, "Reboot"), p .. "Reboot Now", col.Reboot, ry, {Style = "Button", ButtonStyle = "Trigger", Legend = "Reboot", Color = Colors.Reboot})
+        end
+        Place(RowName(cat.Key, i, "Disable"), p .. "Disable", col.Disable, ry, {Style = "Button", ButtonStyle = "Toggle", Legend = "Disable", Color = Colors.Disable})
+        Place(RowName(cat.Key, i, "Suppress"), p .. "Suppress", col.Suppress, ry, {Style = "Button", ButtonStyle = "Toggle", Legend = "Suppress", Color = Colors.Suppress})
+      end
+      y = y + 56 + n * rowStep
+    end
+  end
+
+  return layout, graphics
+end
+
+-----------------------------------------------------------------------------------------------------------------------------------------
+--      Runtime      --
+-----------------------------------------------------------------------------------------------------------------------------------------
+if Controls then
+
+  ST_OK, ST_COMPROMISED, ST_FAULT, ST_NOTPRESENT, ST_MISSING, ST_INIT = 0, 1, 2, 3, 4, 5
+  StateNames = {[0] = "OK", [1] = "Compromised", [2] = "Fault", [3] = "Not Present", [4] = "Missing", [5] = "Initializing"}
+  -- Severity used for "worst of": OK < Initializing < Compromised < Fault/Missing/Not Present
+  Rank = {[0] = 0, [5] = 1, [1] = 2, [3] = 3, [4] = 3, [2] = 3}
+  RankToCode = {[0] = ST_OK, [1] = ST_INIT, [2] = ST_COMPROMISED, [3] = ST_FAULT}
+
+  DebugLevel = ({None = 0, Basic = 1, Verbose = 2})[Properties["Debug Print"].Value] or 0
+  NumSwitches = Properties[SwitchProp].Value
+
+  -- Device rows: {Key, Index, Id, Cat}
+  Devices = {}
+  for _, cat in ipairs(Categories) do
+    for i = 1, Properties[cat.Prop].Value do
+      table.insert(Devices, {Key = cat.Key, Index = i, Id = cat.Key .. " " .. i, Cat = cat})
+    end
+  end
+
+  DeviceById = {}
+  for _, d in ipairs(Devices) do DeviceById[d.Id] = d end
+  ChoiceCountdown = 10
+
+  DevState = {}        -- [Id] = {Mode = "Idle"|"Waiting"|"Rebooting"|"Failed", Remaining = n}
+  CompExists = {}      -- [name] = true for every named component in the design
+  CompCache = {}       -- [name] = Component.New(name)
+  DevCounts = {}       -- [component name] = highest device number (UISP / Ruckus)
+  PortCounts = {}      -- [switch component name] = port count
+  ResetCtl = {}        -- [switch component name] = true if it has "Port N Reset" controls
+  SwitchUsable = {}    -- [switch row] = true if assigned, present and not faulted
+
+  function Log(level, ...)
+    if DebugLevel >= level then print(...) end
+  end
+
+  function Trim(s)
+    return ((s or ""):gsub("^%s+", ""):gsub("%s+$", ""))
+  end
+
+  function Ctl(name)
+    return Controls[name]
+  end
+
+  function FormatTime(secs)
+    secs = math.max(0, math.floor(secs))
+    return string.format("%d:%02d", math.floor(secs / 60), secs % 60)
+  end
+
+  ---------------------------------------------------------------------------------------------------------------------------------------
+  --      Named Components      --
+  ---------------------------------------------------------------------------------------------------------------------------------------
+  function GetComp(name)
+    if name == "" or not CompExists[name] then return nil end
+    if not CompCache[name] then
+      local ok, comp = pcall(Component.New, name)
+      if ok then CompCache[name] = comp end
+    end
+    return CompCache[name]
+  end
+
+  -- Read a control on a named component; returns the control or nil
+  function RemoteCtl(compName, ctlName)
+    local comp = GetComp(compName)
+    if not comp then return nil end
+    local ok, c = pcall(function() return comp[ctlName] end)
+    if ok then return c end
+    return nil
+  end
+
+  MaxProbe = 128
+
+  -- Switch port count and Reset availability, probed directly (cached until Refresh)
+  function SwitchPorts(compName)
+    if compName == "" or not CompExists[compName] then return 0 end
+    if PortCounts[compName] == nil then
+      local ports, misses = 0, 0
+      for p = 1, MaxProbe do
+        if RemoteCtl(compName, "Port " .. p .. " PoE") or RemoteCtl(compName, "Port " .. p .. " Reset") then
+          ports, misses = p, 0
+        else
+          misses = misses + 1
+          if misses >= 4 then break end
+        end
+      end
+      PortCounts[compName] = ports
+      ResetCtl[compName] = ports > 0 and RemoteCtl(compName, "Port 1 Reset") ~= nil
+    end
+    return PortCounts[compName]
+  end
+
+  -- Number of device slots on a UISP / Ruckus block (DevStatus_N / APStatus_N), probed directly
+  function SlotCount(compName, cat)
+    if compName == "" or not CompExists[compName] then return 0 end
+    if DevCounts[compName] == nil then
+      local n, misses = 0, 0
+      for i = 1, MaxProbe do
+        if RemoteCtl(compName, string.format(cat.StatusFmt, i)) then
+          n, misses = i, 0
+        else
+          misses = misses + 1
+          if misses >= 4 then break end
+        end
+      end
+      DevCounts[compName] = n
+    end
+    return DevCounts[compName]
+  end
+
+  function SlotName(compName, cat, n)
+    local c = RemoteCtl(compName, string.format(cat.NameFmt, n))
+    return c and Trim(c.String) or ""
+  end
+
+  -- Find the slot holding a device name; cached per row, re-searched if the block reorders
+  SlotCache = {}
+  function ResolveSlot(dev, compName, sel)
+    local num = tonumber(sel)
+    if num then return num end   -- v1.0.1 designs stored a slot number
+    local cached = SlotCache[dev.Id]
+    if cached and SlotName(compName, dev.Cat, cached) == sel then return cached end
+    for n = 1, SlotCount(compName, dev.Cat) do
+      if SlotName(compName, dev.Cat, n) == sel then
+        SlotCache[dev.Id] = n
+        return n
+      end
+    end
+    SlotCache[dev.Id] = nil
+    return nil
+  end
+
+  -- Case-insensitive sort with precomputed keys, blank entry first
+  function SortedChoices(list)
+    local keyed = {}
+    for i, v in ipairs(list) do keyed[i] = {k = v:lower(), v = v} end
+    table.sort(keyed, function(a, b) return a.k < b.k end)
+    local out = {""}
+    for i, e in ipairs(keyed) do out[i + 1] = e.v end
+    return out
+  end
+
+  -- One cheap pass over the design: sort components by Type, no control reads
+  function ScanComponents()
+    CompExists, CompCache, DevCounts, PortCounts, ResetCtl, SlotCache = {}, {}, {}, {}, {}, {}
+    local lists = {Switch = {}, Controller = {}, AirMax = {}, AP = {}, Power = {}, Other = {}}
+    local plugins = {}
+
+    for _, comp in pairs(Component.GetComponents()) do
+      local name, ctype = comp.Name, comp.Type or ""
+      CompExists[name] = true
+      table.insert(lists.Other, name)
+      if ctype:find("%PLUGIN%", 1, true) then table.insert(plugins, name) end
+      for key, id in pairs(PluginIds) do
+        if ctype:find(id, 1, true) then table.insert(lists[key], name) end
+      end
+    end
+
+    -- Fallback: if a plugin's Id didn't match (different build), offer every plugin block
+    for key in pairs(PluginIds) do
+      if #lists[key] == 0 then lists[key] = plugins end
+    end
+
+    local sorted = {}
+    for key, list in pairs(lists) do sorted[key] = SortedChoices(list) end
+
+    for i = 1, NumSwitches do
+      Ctl(RowName("Switch", i, "Component")).Choices = sorted.Switch
+    end
+    for _, dev in ipairs(Devices) do
+      Ctl(RowName(dev.Key, dev.Index, "Component")).Choices = sorted[dev.Key]
+      UpdateDeviceChoices(dev)
+      UpdateSwitchChoices(dev)
+      UpdatePortChoices(dev)
+    end
+    Log(1, string.format("Scan: %d switches, %d controllers, %d AirMax blocks, %d AP blocks, %d Shelly blocks, %d components",
+      #lists.Switch, #lists.Controller, #lists.AirMax, #lists.AP, #lists.Power, #lists.Other))
+  end
+
+  function CopyList(t)
+    local out = {}
+    for i, v in ipairs(t) do out[i] = v end
+    return out
+  end
+
+  ---------------------------------------------------------------------------------------------------------------------------------------
+  --      Row Choices      --
+  ---------------------------------------------------------------------------------------------------------------------------------------
+  function UpdateDeviceChoices(dev)
+    if not dev.Cat.HasDevNum then return end
+    local comp = Trim(Ctl(RowName(dev.Key, dev.Index, "Component")).String)
+    local names = {}
+    for n = 1, SlotCount(comp, dev.Cat) do
+      local nm = SlotName(comp, dev.Cat, n)
+      if nm ~= "" then table.insert(names, nm) end
+    end
+    Ctl(RowName(dev.Key, dev.Index, "Device")).Choices = SortedChoices(names)
+  end
+
+  function SwitchChoiceLabel(i)
+    local comp = Trim(Ctl(RowName("Switch", i, "Component")).String)
+    if comp == "" then return "Switch " .. i end
+    return "Switch " .. i .. " (" .. comp .. ")"
+  end
+
+  function UpdateSwitchChoices(dev)
+    if not dev.Cat.HasPort then return end
+    local list = {""}
+    for i = 1, NumSwitches do table.insert(list, SwitchChoiceLabel(i)) end
+    Ctl(RowName(dev.Key, dev.Index, "Switch")).Choices = list
+  end
+
+  -- Switch row number from a device's Switch combo ("Switch 2 (Roland-Switch)" -> 2)
+  function DeviceSwitchRow(dev)
+    if not dev.Cat.HasPort then return nil end
+    local s = Ctl(RowName(dev.Key, dev.Index, "Switch")).String
+    local n = tonumber(s:match("^%s*Switch (%d+)"))
+    if n and n >= 1 and n <= NumSwitches then return n end
+    return nil
+  end
+
+  function DeviceSwitchComp(dev)
+    local row = DeviceSwitchRow(dev)
+    if not row then return nil, nil end
+    return row, Trim(Ctl(RowName("Switch", row, "Component")).String)
+  end
+
+  function UpdatePortChoices(dev)
+    if not dev.Cat.HasPort then return end
+    local _, comp = DeviceSwitchComp(dev)
+    local list = {""}
+    for p = 1, comp and SwitchPorts(comp) or 0 do table.insert(list, tostring(p)) end
+    Ctl(RowName(dev.Key, dev.Index, "Port")).Choices = list
+  end
+
+  function DevicePort(dev)
+    return tonumber(Trim(Ctl(RowName(dev.Key, dev.Index, "Port")).String))
+  end
+
+  ---------------------------------------------------------------------------------------------------------------------------------------
+  --      Status Reading      --
+  ---------------------------------------------------------------------------------------------------------------------------------------
+  -- Remove a leading "<State> - " so messages combine cleanly
+  function StripState(s)
+    s = Trim(s)
+    for _, state in pairs(StateNames) do
+      local pre = state .. " - "
+      if s:sub(1, #pre) == pre then return Trim(s:sub(#pre + 1)) end
+      if s == state then return "" end
+    end
+    return s
+  end
+
+  -- Returns code, message, display name, issue (issue = {sev, text} for Plugin Status) or nil if unassigned
+  function ReadInput(key, i, cat)
+    local comp = Trim(Ctl(RowName(key, i, "Component")).String)
+    if comp == "" then return nil end
+    if not CompExists[comp] then
+      return ST_MISSING, "Component not found", comp, {ST_FAULT, "'" .. comp .. "' not found"}
+    end
+
+    local statusCtl, name = nil, comp
+    if cat and cat.HasDevNum then
+      local sel = Trim(Ctl(RowName(key, i, "Device")).String)
+      if sel == "" then
+        return ST_NOTPRESENT, "Select a device", comp, {ST_COMPROMISED, key .. " " .. i .. ": no device selected"}
+      end
+      local dev = DeviceById[key .. " " .. i]
+      local n = ResolveSlot(dev, comp, sel)
+      if not n then
+        if SlotCount(comp, cat) == 0 then
+          return ST_MISSING, "No devices in " .. comp, sel, {ST_FAULT, "'" .. comp .. "' has no " .. cat.Singular .. " devices"}
+        end
+        return ST_MISSING, "Not found in " .. comp, sel, {ST_COMPROMISED, sel .. " not found in " .. comp}
+      end
+      statusCtl = RemoteCtl(comp, string.format(cat.StatusFmt, n))
+      local devName = SlotName(comp, cat, n)
+      name = devName ~= "" and devName or sel
+      if not statusCtl then
+        return ST_MISSING, "Device not in block", name, {ST_FAULT, comp .. " has no slot " .. n}
+      end
+    else
+      statusCtl = RemoteCtl(comp, "Status") or RemoteCtl(comp, "status")
+      if not statusCtl then
+        return ST_MISSING, "No Status control", comp, {ST_FAULT, "'" .. comp .. "' has no Status control"}
+      end
+    end
+
+    local code = math.floor(tonumber(statusCtl.Value) or ST_MISSING)
+    if not StateNames[code] then code = ST_FAULT end
+    local msg = StripState(statusCtl.String or "")
+    if msg == "" then msg = StateNames[code] end
+    return code, msg, name, nil
+  end
+
+  function IsFault(code)
+    return code == ST_FAULT or code == ST_MISSING
+  end
+
+  function SetStatus(ctl, code, msg)
+    ctl.Value = code
+    ctl.String = msg
+  end
+
+  ---------------------------------------------------------------------------------------------------------------------------------------
+  --      PoE Reset      --
+  ---------------------------------------------------------------------------------------------------------------------------------------
+  -- Fires "Port N Reset" on the device's switch. Returns true if sent, or false + reason.
+  function FirePortReset(dev)
+    if not dev.Cat.CanReboot then return false, "no PoE control for " .. dev.Cat.Plural end
+    local row, comp = DeviceSwitchComp(dev)
+    local port = DevicePort(dev)
+    if not row or not comp or comp == "" or not port then return false, "no switch port assigned" end
+    if not SwitchUsable[row] then return false, "Switch " .. row .. " unavailable" end
+    local ctl = RemoteCtl(comp, "Port " .. port .. " Reset")
+    if not ctl then return false, "'" .. comp .. "' has no Port " .. port .. " Reset" end
+    local ok = pcall(function() ctl:Trigger() end)
+    if not ok then
+      ok = pcall(function()
+        ctl.Boolean = true
+        Timer.CallAfter(function() ctl.Boolean = false end, 0.5)
+      end)
+    end
+    if ok then
+      Log(1, dev.Id .. ": PoE reset sent to " .. comp .. " port " .. port)
+      return true
+    end
+    return false, "reset on '" .. comp .. "' failed"
+  end
+
+  ---------------------------------------------------------------------------------------------------------------------------------------
+  --      Auto Reboot State Machine      --
+  ---------------------------------------------------------------------------------------------------------------------------------------
+  function ResetState(dev)
+    DevState[dev.Id] = {Mode = "Idle", Remaining = 0}
+  end
+
+  -- Returns an issue {sev, text} for Plugin Status, or nil
+  function RunAutoReboot(dev, code, name)
+    local st = DevState[dev.Id]
+    local timer = Ctl(RowName(dev.Key, dev.Index, "Timer"))
+    local auto = Ctl(RowName(dev.Key, dev.Index, "Auto Reboot")).Boolean
+    local row, comp = DeviceSwitchComp(dev)
+    local assigned = row and comp and comp ~= "" and DevicePort(dev)
+    local timeout = Controls.RebootTimeout.Value
+
+    if not IsFault(code) then
+      if st.Mode == "Rebooting" or st.Mode == "Failed" then Log(1, dev.Id .. " (" .. name .. ") recovered") end
+      st.Mode, st.Remaining = "Idle", 0
+      timer.String = ""
+      return nil
+    end
+
+    if not auto or not assigned then
+      if st.Mode ~= "Idle" then st.Mode, st.Remaining = "Idle", 0 end
+      timer.String = ""
+      if auto and not assigned then return {ST_COMPROMISED, name .. ": Auto Reboot has no switch port"} end
+      return nil
+    end
+
+    if st.Mode == "Idle" then
+      st.Mode, st.Remaining = "Waiting", timeout
+      Log(1, dev.Id .. " (" .. name .. ") faulted - reboot in " .. timeout .. " s")
+    elseif st.Mode == "Waiting" then
+      st.Remaining = st.Remaining - 1
+      if st.Remaining <= 0 then
+        st.Remaining = 0
+        local sent, why = FirePortReset(dev)
+        if sent then
+          st.Mode, st.Remaining = "Rebooting", timeout
+        else
+          timer.String = "Wait switch"
+          return {ST_COMPROMISED, name .. ": reboot pending - " .. why}
+        end
+      end
+    elseif st.Mode == "Rebooting" then
+      st.Remaining = st.Remaining - 1
+      if st.Remaining <= 0 then
+        st.Mode, st.Remaining = "Failed", 0
+        Log(1, dev.Id .. " (" .. name .. ") did not recover after PoE reset")
+      end
+    end
+
+    if st.Mode == "Waiting" then
+      timer.String = "Reboot " .. FormatTime(st.Remaining)
+    elseif st.Mode == "Rebooting" then
+      timer.String = "Recover " .. FormatTime(st.Remaining)
+    elseif st.Mode == "Failed" then
+      timer.String = "Failed"
+      return {ST_FAULT, "Unable to recover device " .. name}
+    end
+    return nil
+  end
+
+  ---------------------------------------------------------------------------------------------------------------------------------------
+  --      Main Tick (1 s)      --
+  ---------------------------------------------------------------------------------------------------------------------------------------
+  -- Applies Disable / Suppress. Returns true if the input should be counted.
+  function InputActive(key, i, code)
+    if Ctl(RowName(key, i, "Disable")).Boolean then return false end
+    local sup = Ctl(RowName(key, i, "Suppress"))
+    if sup.Boolean then
+      if code == ST_OK then
+        sup.Boolean = false
+        Log(1, key .. " " .. i .. " reported OK - suppress released")
+        return true
+      end
+      return false
+    end
+    return true
+  end
+
+  function Plural(n, cat)
+    return n .. " " .. (n == 1 and cat.Singular or cat.Plural)
+  end
+
+  function Tick()
+    -- Refresh AirMax / AP name lists every 10 s (names appear after those blocks poll)
+    ChoiceCountdown = ChoiceCountdown - 1
+    if ChoiceCountdown <= 0 then
+      ChoiceCountdown = 10
+      for _, dev in ipairs(Devices) do UpdateDeviceChoices(dev) end
+    end
+
+    local entries = {}   -- {Rank, Text, Group}
+    local issues = {}    -- {sev, text}
+    local counts = {Switch = 0}
+    for _, cat in ipairs(Categories) do counts[cat.Key] = 0 end
+
+    -- Switches
+    for i = 1, NumSwitches do
+      local code, msg, name, issue = ReadInput("Switch", i, nil)
+      local stCtl = Ctl(RowName("Switch", i, "Status"))
+      SwitchUsable[i] = false
+      if code == nil then
+        SetStatus(stCtl, ST_NOTPRESENT, "Not assigned")
+      else
+        SetStatus(stCtl, code, msg)
+        SwitchUsable[i] = not IsFault(code) and code ~= ST_NOTPRESENT and not issue
+        if InputActive("Switch", i, code) then
+          if issue then table.insert(issues, issue) end
+          counts.Switch = counts.Switch + 1
+          table.insert(entries, {Rank = Rank[code], Text = name .. ": " .. msg})
+        end
+      end
+    end
+
+    -- Devices
+    for _, dev in ipairs(Devices) do
+      local code, msg, name, issue = ReadInput(dev.Key, dev.Index, dev.Cat)
+      local stCtl = Ctl(RowName(dev.Key, dev.Index, "Status"))
+      local timer = dev.Cat.CanReboot and Ctl(RowName(dev.Key, dev.Index, "Timer")) or {}
+      if code == nil then
+        SetStatus(stCtl, ST_NOTPRESENT, "Not assigned")
+        ResetState(dev)
+        timer.String = ""
+      else
+        SetStatus(stCtl, code, msg)
+        if InputActive(dev.Key, dev.Index, code) then
+          counts[dev.Key] = counts[dev.Key] + 1
+          if issue then
+            -- Configuration problem (component / device # / Status control missing): alert, never reboot
+            table.insert(issues, issue)
+            ResetState(dev)
+            timer.String = ""
+          elseif dev.Cat.CanReboot then
+            local rIssue = RunAutoReboot(dev, code, name)
+            if rIssue then table.insert(issues, rIssue) end
+          end
+          local text = name .. ": " .. msg
+          if DevState[dev.Id].Mode == "Failed" then
+            text = "Unable to recover device " .. name .. " (" .. msg .. ")"
+          elseif DevState[dev.Id].Mode == "Waiting" then
+            text = text .. " (auto reboot in " .. FormatTime(DevState[dev.Id].Remaining) .. ")"
+          elseif DevState[dev.Id].Mode == "Rebooting" then
+            text = text .. " (rebooted, waiting " .. FormatTime(DevState[dev.Id].Remaining) .. ")"
+          end
+          table.insert(entries, {Rank = Rank[code], Text = text})
+        else
+          ResetState(dev)
+          timer.String = Ctl(RowName(dev.Key, dev.Index, "Disable")).Boolean and "Disabled" or "Suppressed"
+        end
+      end
+    end
+
+    UpdateCombined(entries, counts)
+    UpdatePluginStatus(issues)
+  end
+
+  function UpdateCombined(entries, counts)
+    local c = Controls.CombinedStatus
+    if #entries == 0 then
+      SetStatus(c, ST_NOTPRESENT, "No devices assigned")
+      Controls.OK.Boolean, Controls.Compromised.Boolean, Controls.Fault.Boolean = false, false, false
+      return
+    end
+
+    local worst = 0
+    for _, e in ipairs(entries) do if e.Rank > worst then worst = e.Rank end end
+
+    if worst == 0 then
+      local parts = {}
+      for _, cat in ipairs(Categories) do
+        if counts[cat.Key] > 0 then table.insert(parts, Plural(counts[cat.Key], cat)) end
+      end
+      if counts.Switch > 0 then
+        table.insert(parts, counts.Switch .. " " .. (counts.Switch == 1 and "Switch" or "Switches"))
+      end
+      SetStatus(c, ST_OK, "All Devices OK - " .. table.concat(parts, ", "))
+    else
+      local texts = {}
+      for _, e in ipairs(entries) do
+        if e.Rank == worst then table.insert(texts, e.Text) end
+      end
+      SetStatus(c, RankToCode[worst], table.concat(texts, ", "))
+    end
+
+    Controls.OK.Boolean = worst == 0
+    Controls.Compromised.Boolean = worst == 1 or worst == 2
+    Controls.Fault.Boolean = worst == 3
+  end
+
+  function UpdatePluginStatus(issues)
+    if #issues == 0 then
+      SetStatus(Controls.PluginStatus, ST_OK, "")
+      return
+    end
+    local worst, texts = ST_COMPROMISED, {}
+    for _, iss in ipairs(issues) do
+      if iss[1] == ST_FAULT then worst = ST_FAULT end
+    end
+    for _, iss in ipairs(issues) do
+      if iss[1] == worst then table.insert(texts, iss[2]) end
+    end
+    SetStatus(Controls.PluginStatus, worst, table.concat(texts, ", "))
+  end
+
+  ---------------------------------------------------------------------------------------------------------------------------------------
+  --      Event Handlers      --
+  ---------------------------------------------------------------------------------------------------------------------------------------
+  Controls.Refresh.EventHandler = function()
+    ScanComponents()
+    Tick()
+  end
+
+  for i = 1, NumSwitches do
+    local row = i
+    Ctl(RowName("Switch", row, "Component")).EventHandler = function()
+      for _, dev in ipairs(Devices) do
+        UpdateSwitchChoices(dev)
+        if DeviceSwitchRow(dev) == row then UpdatePortChoices(dev) end
+      end
+      Tick()
+    end
+  end
+
+  for _, d in ipairs(Devices) do
+    local dev = d
+    ResetState(dev)
+    Ctl(RowName(dev.Key, dev.Index, "Component")).EventHandler = function()
+      SlotCache[dev.Id] = nil
+      UpdateDeviceChoices(dev)
+      ResetState(dev)
+      Tick()
+    end
+    if dev.Cat.HasDevNum then
+      Ctl(RowName(dev.Key, dev.Index, "Device")).EventHandler = function()
+        ResetState(dev)
+        Tick()
+      end
+    end
+    if dev.Cat.HasPort then
+      Ctl(RowName(dev.Key, dev.Index, "Switch")).EventHandler = function()
+        UpdatePortChoices(dev)
+      end
+    end
+    if dev.Cat.CanReboot then
+      Ctl(RowName(dev.Key, dev.Index, "Reboot")).EventHandler = function()
+        local sent, why = FirePortReset(dev)
+        if sent then
+          DevState[dev.Id] = {Mode = "Rebooting", Remaining = Controls.RebootTimeout.Value}
+        else
+          Log(1, dev.Id .. ": manual reboot not sent - " .. why)
+        end
+      end
+    end
+  end
+
+  ---------------------------------------------------------------------------------------------------------------------------------------
+  --      Startup      --
+  ---------------------------------------------------------------------------------------------------------------------------------------
+  -- Scan just after load (outside the load slice), then start the 1 s status tick
+  TickTimer = Timer.New()
+  TickTimer.EventHandler = Tick
+  Timer.CallAfter(function()
+    ScanComponents()
+    Tick()
+    TickTimer:Start(1)
+  end, 0.1)
+end

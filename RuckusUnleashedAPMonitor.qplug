@@ -51,7 +51,7 @@ PluginInfo = {
   Version = "1.0.2",
   BuildVersion = "1.0.2.0",
   Id = "7c1d4b3e-2f6a-4e8b-9a51-3d0c8e6f2b17",
-  Author = "Kevin",
+  Author = "K. Rhodus // Light Show Network"
   Description = "Monitors RUCKUS Unleashed (200.15.x) access point status via the Unleashed HTTPS AJAX API.",
 }
 

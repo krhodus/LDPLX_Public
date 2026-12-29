@@ -1,0 +1,1480 @@
+--[[
+Falcon Pi Player (FPP) Control Plugin
+Created by Kevin Rhodus
+kevin (a) lightshownetwork.com
+
+Controls Falcon Player (https://github.com/FalconChristmas/fpp) through its REST API.
+
+Version History:
+1.0 - Initial Build
+2.0.0 - Rebuilt as a full .qplug against the current FPP OpenAPI spec:
+        pause/resume/graceful stop, repeat, commands/presets/scripts/events, JSON backup+restore,
+        update status, warnings, MultiSync systems, guarded power actions, test patterns,
+        mode change via /api/settings (replaces removed fppxml.php call)
+2.1.0 - Poll interval is now a runtime control (PollInterval); IP Address property removed;
+        all functions globally scoped
+2.2.0 - Fixed test cycle notificaiton to set to Cycle mode
+2.2.1 - Fixed test cycle notification to set to Cycle RGB
+2.2.2 - Fixed test cycle notification to set to Cycle RGB with 1 second cycle time
+2.3.0 - Connection loss handling: removed the "Compromised - bad response" state; a player must miss
+        3 polls in a row before going to "Fault - No Response from FPP" (last known state is kept until
+        then); status/outputs are no longer rewritten while the player stays in fault; setStatus only
+        writes on change
+2.3.1 - Added a 90 second grace period when fppd reports "Not Running" (show pushes / controller
+        updates restart it) before going to "FPPD Not Running" fault; last known state is held meanwhile
+2.4.0 - Added MAC Address under System, read from /api/network/interface on connect
+]]--
+
+PluginInfo = {
+  Name = "Light Show Network~Falcon Pi Player",
+  Version = "2.4.0",
+  Id = "7f0a6f6e-3a53-4d3b-9a43-00000f500002",
+  Description = "Monitor and control a Falcon Pi Player (FPP) over its REST API.",
+  ShowDebug = false,
+  Author = "Kevin Rhodus"
+}
+
+function GetColor(props)
+  return { 56, 104, 168 }
+end
+
+function GetPrettyName(props)
+  return "Falcon Pi Player v" .. PluginInfo.Version
+end
+
+function GetProperties()
+  return {
+    { Name = "Debug Print", Type = "enum", Choices = { "None", "Tx", "Rx", "Tx/Rx", "Function Calls", "All" }, Value = "None" }
+  }
+end
+
+function RectifyProperties(props)
+  return props
+end
+
+-- Pins are declared per-control via PinStyle/UserPin in GetControls.
+
+-- ===========================================================================
+-- Falcon Pi Player plugin : controls, pages and layout (UI half)
+-- ===========================================================================
+
+function GetControls(props)
+  local ctls = {}
+  local function add(t) table.insert(ctls, t) end
+
+  -- helpers (local only)
+  local function text(name, pin)
+    local t = { Name = name, ControlType = "Text", Count = 1, UserPin = pin ~= nil, PinStyle = pin or "None" }
+    add(t)
+  end
+  local function indText(name, pin)
+    add({ Name = name, ControlType = "Indicator", IndicatorType = "Text", Count = 1,
+          UserPin = pin ~= nil, PinStyle = pin or "None" })
+  end
+  local function led(name, pin)
+    add({ Name = name, ControlType = "Indicator", IndicatorType = "Led", Count = 1,
+          UserPin = pin ~= nil, PinStyle = pin or "None" })
+  end
+  local function trigger(name, pin)
+    add({ Name = name, ControlType = "Button", ButtonType = "Trigger", Count = 1,
+          UserPin = pin ~= nil, PinStyle = pin or "None" })
+  end
+  local function toggle(name, pin)
+    add({ Name = name, ControlType = "Button", ButtonType = "Toggle", Count = 1,
+          UserPin = pin ~= nil, PinStyle = pin or "None" })
+  end
+  local function knobInt(name, min, max, count, pin)
+    add({ Name = name, ControlType = "Knob", ControlUnit = "Integer", Min = min, Max = max,
+          Count = count or 1, UserPin = pin ~= nil, PinStyle = pin or "None" })
+  end
+  local function knobFloat(name, min, max)
+    add({ Name = name, ControlType = "Knob", ControlUnit = "Float", Min = min, Max = max,
+          Count = 1, UserPin = false, PinStyle = "None" })
+  end
+
+  -- Connection / health
+  text("IPAddress", "Input")
+  add({ Name = "Status", ControlType = "Indicator", IndicatorType = "Status", Count = 1,
+        UserPin = true, PinStyle = "Output" })
+  led("FPPDRunning", "Output")
+  indText("Warnings")
+  knobInt("WarningCount", 0, 999)
+
+  -- Now playing
+  indText("Mode", "Output")
+  indText("FPPstatus", "Output")
+  indText("CurrentPlaylist", "Output")
+  indText("PlaylistItem")
+  indText("SequenceName")
+  indText("MediaName")
+  indText("ElapsedTime")
+  indText("RemainingTime")
+  knobFloat("Time", 0, 1)
+
+  -- Schedule
+  indText("ScheduledStartTime")
+  indText("ActualStartTime")
+  indText("CurrentStopTime")
+  indText("NextPlaylist")
+  indText("NextStartTime")
+
+  -- Playback / playlists
+  text("Playlists")
+  trigger("RefreshPlaylists")
+  trigger("Play", "Input")
+  trigger("Stop", "Input")
+  trigger("StopGraceful")
+  trigger("StopAfterLoop")
+  toggle("Pause", "Input")
+  toggle("Repeat")
+  knobInt("Volume", 0, 100, 1, "Input")
+  text("NotificationPlaylist")
+
+  -- Player mode
+  text("SetMode")
+  toggle("SendMultiSync", "Both")
+  indText("MultiSyncSystems")
+
+  -- Test mode
+  toggle("TestMode")
+  text("TestPattern")
+  knobInt("TestColor", 0, 255, 3)
+  text("TestChannelRange")
+  knobInt("TestCycleMS", 100, 10000)
+  knobInt("PollInterval", 2, 120)
+
+  -- System info
+  for _, n in ipairs({ "FPP_Version", "FPP_Hostname", "FPP_Description", "FPP_OSVersion",
+                       "FPP_GitVersion", "FPP_HostType", "FPP_Branch", "FPP_Kernel",
+                       "FPP_Uptime", "FPP_IPs", "FPP_MAC" }) do
+    indText(n)
+  end
+  for _, n in ipairs({ "FPP_Memory", "FPP_RootDisk", "FPP_MediaDisk", "FPP_CPU" }) do
+    knobFloat(n, 0, 1)
+  end
+
+  -- Update
+  led("UpgradeAvailable")
+  indText("UpdateStatus")
+  led("UpdateInProgress")
+  trigger("Upgrade")
+
+  -- Backups
+  trigger("BackupController")
+  trigger("RestoreController")
+  text("BackupList")
+  trigger("RefreshBackups")
+  indText("LastBackupDate")
+  indText("BackupStatus")
+
+  -- Commands, scripts, events
+  text("CommandList")
+  text("CommandArgs")
+  trigger("RunCommand")
+  indText("CommandResult")
+  text("PresetList")
+  trigger("RunPreset")
+  text("ScriptList")
+  trigger("RunScript")
+  text("EventList")
+  trigger("TriggerEvent")
+  trigger("RefreshLists")
+
+  -- Power (guarded)
+  toggle("PowerArm")
+  trigger("RestartFPPD")
+  trigger("Reboot")
+  trigger("Shutdown")
+
+  return ctls
+end
+
+function GetPages(props)
+  return { { name = "Main" }, { name = "Tools" } }
+end
+
+function GetControlLayout(props)
+  local layout, graphics = {}, {}
+
+  -- page selection (Q-SYS passes props["page_index"].Value; also accept a plain number)
+  local page = 1
+  local pi = props and props["page_index"]
+  if type(pi) == "table" then page = tonumber(pi.Value) or 1
+  elseif type(pi) == "number" then page = pi end
+
+  -- palette (mirrors UI.png)
+  local C = {
+    black   = { 0, 0, 0 },
+    white   = { 255, 255, 255 },
+    field   = { 70, 70, 70 },
+    stroke  = { 255, 255, 255 },
+    green   = { 79, 121, 28 },
+    red     = { 230, 50, 35 },
+    darkred = { 120, 20, 15 },
+    blue    = { 30, 80, 230 },
+    meter   = { 60, 200, 120 },
+    volume  = { 230, 50, 35 },
+    amber   = { 230, 150, 20 },
+    grey    = { 110, 110, 110 },
+    fppBlue = { 70, 120, 200 },
+  }
+
+  local ROW, LBLW, FIELDW = 24, 190, 300
+
+  -- graphics helpers ---------------------------------------------------------
+  local bgBox
+  local function background(w, h)
+    bgBox = { Type = "GroupBox", Fill = C.black, StrokeWidth = 0,
+      CornerRadius = 0, Position = { 0, 0 }, Size = { w, h } }
+    table.insert(graphics, bgBox)
+  end
+  local function group(title, x, y, w, h)
+    table.insert(graphics, { Type = "GroupBox", Text = "", Fill = C.black, StrokeColor = C.stroke,
+      StrokeWidth = 2, CornerRadius = 10, Position = { x, y + 14 }, Size = { w, h - 14 } })
+    -- tab-style title
+    table.insert(graphics, { Type = "GroupBox", Fill = C.black, StrokeColor = C.stroke,
+      StrokeWidth = 2, CornerRadius = 8, Position = { x + 10, y }, Size = { 170, 28 } })
+    table.insert(graphics, { Type = "Label", Text = title, Font = "Montserrat", FontStyle = "Bold",
+      FontSize = 16, Color = C.white, HTextAlign = "Left",
+      Position = { x + 18, y + 2 }, Size = { 160, 24 } })
+  end
+  local function label(txt, x, y, w, h)
+    table.insert(graphics, { Type = "Label", Text = txt, FontSize = 14, Color = C.white,
+      HTextAlign = "Right", Position = { x, y }, Size = { w or LBLW, h or ROW } })
+  end
+
+  -- control helpers ----------------------------------------------------------
+  local function ind(name, x, y, w, h, extra)
+    local t = { Style = "Text", IsReadOnly = true, Color = C.field, StrokeColor = C.stroke,
+      StrokeWidth = 1, CornerRadius = 0, FontSize = 12, HTextAlign = "Center",
+      Position = { x, y }, Size = { w or FIELDW, h or (ROW - 2) } }
+    for k, v in pairs(extra or {}) do t[k] = v end
+    layout[name] = t
+  end
+  local function edit(name, x, y, w, h)
+    layout[name] = { Style = "Text", Color = { 210, 210, 210 }, StrokeColor = C.stroke,
+      StrokeWidth = 1, FontSize = 12, HTextAlign = "Center",
+      Position = { x, y }, Size = { w or FIELDW, h or (ROW - 2) } }
+  end
+  local function combo(name, x, y, w, h)
+    layout[name] = { Style = "ComboBox", Color = { 210, 210, 210 }, StrokeColor = C.stroke,
+      StrokeWidth = 1, FontSize = 12, Position = { x, y }, Size = { w or FIELDW, h or (ROW - 2) } }
+  end
+  local function btn(name, legend, x, y, w, h, style, color, offColor, fs)
+    local t = { Style = "Button", ButtonStyle = style or "Trigger", ButtonVisualStyle = "Flat",
+      Legend = legend, FontSize = fs or 12, Color = color or C.green, StrokeWidth = 0,
+      CornerRadius = 2, Position = { x, y }, Size = { w, h } }
+    if offColor then t.OffColor = offColor; t.UnlinkOffColor = true end
+    layout[name] = t
+  end
+  local function ledCtl(name, x, y, color)
+    layout[name] = { Style = "Led", Color = color or C.green, OffColor = C.darkred,
+      UnlinkOffColor = true, StrokeWidth = 1, StrokeColor = C.stroke,
+      Position = { x, y + 3 }, Size = { 16, 16 } }
+  end
+  local function meter(name, x, y, w, h, color)
+    layout[name] = { Style = "Meter", MeterStyle = "Level", IsReadOnly = true,
+      Color = color or C.meter, StrokeColor = C.stroke, StrokeWidth = 1,
+      ShowTextbox = false, Position = { x, y }, Size = { w or FIELDW, h or (ROW - 2) } }
+  end
+  local function fader(name, x, y, w, h, color, textbox)
+    layout[name] = { Style = "Fader", Color = color or C.volume, StrokeColor = C.stroke,
+      StrokeWidth = 1, ShowTextbox = textbox ~= false, Position = { x, y },
+      Size = { w or FIELDW, h or (ROW - 2) } }
+  end
+
+  -- row helper inside a group: label at gx, field at gx+LBLW+10
+  local function rowLabel(txt, gx, y) label(txt .. ":", gx + 5, y, LBLW) end
+  local FX = LBLW + 15   -- field offset from group x
+
+  if page == 1 then
+    -- =========================== MAIN PAGE ===================================
+    local W, H = 1110, 1236
+    background(W, H)
+
+    -- Header (logo text + hostname/description)
+    table.insert(graphics, { Type = "Label", Text = "FPP", Font = "Montserrat", FontStyle = "Bold",
+      FontSize = 40, Color = C.white, HTextAlign = "Left", Position = { 20, 8 }, Size = { 140, 56 } })
+    table.insert(graphics, { Type = "Label", Text = "Falcon Pi Player", FontSize = 11,
+      Color = C.fppBlue, HTextAlign = "Left", Position = { 22, 58 }, Size = { 140, 14 } })
+    ind("FPP_Hostname", 180, 10, 380, 30, { Color = C.black, StrokeWidth = 0, FontSize = 20,
+      HTextAlign = "Left", IsBold = true })
+    ind("FPP_Description", 180, 42, 380, 24, { Color = C.black, StrokeWidth = 0, FontSize = 14,
+      HTextAlign = "Left" })
+    label("Status:", 600, 24, 120)
+    layout["Status"] = { Style = "Text", IsReadOnly = true, FontSize = 12, StrokeWidth = 1,
+      StrokeColor = C.stroke, Position = { 730, 22 }, Size = { 360, 26 } }
+
+    local L, R, GW = 10, 570, 530
+
+    -- Player Info -------------------------------------------------------------
+    local y = 80
+    group("Player Info", L, y, GW, 40 + 7 * ROW + 12)
+    local ry = y + 38
+    rowLabel("Player IP Address", L, ry); edit("IPAddress", L + FX, ry, FIELDW - 26)
+    ledCtl("FPPDRunning", L + FX + FIELDW - 20, ry); ry = ry + ROW
+    rowLabel("Player Mode", L, ry); ind("Mode", L + FX, ry); ry = ry + ROW
+    rowLabel("Player Status", L, ry); ind("FPPstatus", L + FX, ry); ry = ry + ROW
+    rowLabel("Warnings", L, ry); ind("Warnings", L + FX, ry, FIELDW, ROW * 2 - 2,
+      { WordWrap = true, Color = { 60, 40, 0 } }); ry = ry + ROW * 2
+    rowLabel("Warning Count", L, ry)
+    layout["WarningCount"] = { Style = "Text", IsReadOnly = true, Color = C.field, StrokeColor = C.stroke,
+      StrokeWidth = 1, FontSize = 12, HTextAlign = "Center", Position = { L + FX, ry }, Size = { 60, ROW - 2 } }
+    ry = ry + ROW
+    rowLabel("Poll Interval (s)", L, ry); edit("PollInterval", L + FX, ry, 60)
+
+    -- Currently Playing -------------------------------------------------------
+    y = y + 40 + 7 * ROW + 12 + 10
+    local cpH = 40 + 9 * ROW + 12
+    group("Currently Playing", L, y, GW, cpH)
+    ry = y + 38
+    rowLabel("Current Playlist", L, ry); ind("CurrentPlaylist", L + FX, ry); ry = ry + ROW
+    rowLabel("Playlist Item", L, ry); ind("PlaylistItem", L + FX, ry); ry = ry + ROW
+    rowLabel("Sequence Name", L, ry); ind("SequenceName", L + FX, ry); ry = ry + ROW
+    rowLabel("Media Name", L, ry); ind("MediaName", L + FX, ry); ry = ry + ROW
+    rowLabel("Elapsed / Remaining", L, ry)
+    ind("ElapsedTime", L + FX, ry, FIELDW / 2 - 3)
+    ind("RemainingTime", L + FX + FIELDW / 2 + 3, ry, FIELDW / 2 - 3); ry = ry + ROW
+    rowLabel("Time", L, ry); meter("Time", L + FX, ry, FIELDW, ROW - 2, C.blue); ry = ry + ROW
+    ry = ry + ROW / 2
+    rowLabel("Volume", L, ry); fader("Volume", L + FX, ry, FIELDW, ROW + 2, C.volume, true)
+
+    -- Playlists ---------------------------------------------------------------
+    y = y + cpH + 10
+    local plH = 40 + ROW + 84 + 28 + 56 + 34 + 34 + 12
+    group("Playlists", L, y, GW, plH)
+    ry = y + 38
+    rowLabel("Notification Playlist", L, ry); combo("NotificationPlaylist", L + FX, ry); ry = ry + ROW + 4
+    rowLabel("Playlists", L, ry + 28)
+    layout["Playlists"] = { Style = "ListBox", Color = { 110, 110, 110 }, StrokeColor = C.stroke,
+      StrokeWidth = 1, FontSize = 12, Position = { L + FX, ry }, Size = { FIELDW, 80 } }
+    ry = ry + 84
+    btn("RefreshPlaylists", "Refresh Playlists", L + FX, ry, FIELDW, 24, "Trigger", C.grey); ry = ry + 28
+    local bw = FIELDW / 2 - 3
+    btn("Play", "\u{25B6}  Play", L + FX, ry, bw, 52, "Trigger", C.green, nil, 18)
+    btn("Stop", "\u{25A0}  Stop", L + FX + bw + 6, ry, bw, 52, "Trigger", { 110, 20, 15 }, nil, 18)
+    ry = ry + 56
+    btn("Pause", "Pause", L + FX, ry, bw, 30, "Toggle", C.amber, C.grey)
+    btn("Repeat", "Repeat", L + FX + bw + 6, ry, bw, 30, "Toggle", C.green, C.grey)
+    ry = ry + 34
+    btn("StopGraceful", "Stop Graceful", L + FX, ry, bw, 30, "Trigger", C.red)
+    btn("StopAfterLoop", "Stop After Loop", L + FX + bw + 6, ry, bw, 30, "Trigger", C.red)
+
+    -- System ------------------------------------------------------------------
+    y = y + plH + 10
+    local sysRows = {
+      { "Host Type", "FPP_HostType" }, { "FPP Version", "FPP_Version" },
+      { "FPPOS Version", "FPP_OSVersion" }, { "Local Git Version", "FPP_GitVersion" },
+      { "Branch", "FPP_Branch" }, { "Kernel", "FPP_Kernel" }, { "Uptime", "FPP_Uptime" },
+      { "IP Addresses", "FPP_IPs" }, { "MAC Address", "FPP_MAC" },
+    }
+    local meters = {
+      { "CPU", "FPP_CPU" }, { "Memory", "FPP_Memory" },
+      { "Root Disk Usage", "FPP_RootDisk" }, { "Media Disk Usage", "FPP_MediaDisk" },
+    }
+    local sysH = 40 + (#sysRows + #meters) * ROW + 12
+    group("System", L, y, GW, sysH)
+    ry = y + 38
+    for _, r in ipairs(sysRows) do
+      rowLabel(r[1], L, ry); ind(r[2], L + FX, ry); ry = ry + ROW
+    end
+    for _, r in ipairs(meters) do
+      rowLabel(r[1], L, ry); meter(r[2], L + FX, ry, FIELDW, ROW - 2, C.meter); ry = ry + ROW
+    end
+
+    -- ======================= RIGHT COLUMN ====================================
+    -- Player Mode
+    y = 80
+    local pmH = 40 + ROW + 6 + 56 + 12
+    group("Player Mode", R, y, GW, pmH)
+    ry = y + 38
+    rowLabel("Set Player Mode", R, ry); combo("SetMode", R + FX, ry); ry = ry + ROW + 6
+    rowLabel("Send MultiSync", R, ry + 16)
+    btn("SendMultiSync", "MultiSync", R + FX, ry, FIELDW, 52, "Toggle", C.green, C.red, 14)
+
+    -- Scheduled Events
+    y = y + pmH + 10
+    local seH = 40 + 5 * ROW + 12
+    group("Scheduled Events", R, y, GW, seH)
+    ry = y + 38
+    for _, r in ipairs({ { "Scheduled Start", "ScheduledStartTime" }, { "Actual Start", "ActualStartTime" },
+                         { "Scheduled Stop", "CurrentStopTime" }, { "Next Playlist", "NextPlaylist" },
+                         { "Next Time", "NextStartTime" } }) do
+      rowLabel(r[1], R, ry); ind(r[2], R + FX, ry); ry = ry + ROW
+    end
+
+    -- Test Mode
+    y = y + seH + 10
+    local tmH = 40 + 56 + ROW + 3 * 34 + 2 * ROW + 16
+    group("Test Mode", R, y, GW, tmH)
+    ry = y + 38
+    rowLabel("Test Mode", R, ry + 16)
+    btn("TestMode", "Test Mode", R + FX, ry, FIELDW, 52, "Toggle", C.green, C.red, 14); ry = ry + 56
+    rowLabel("Test Pattern", R, ry); combo("TestPattern", R + FX, ry); ry = ry + ROW + 4
+    rowLabel("Test Color", R, ry + 34)
+    local tc = { { 230, 40, 30 }, { 140, 230, 50 }, { 20, 20, 230 } }
+    for i = 1, 3 do
+      fader("TestColor " .. i, R + FX, ry, FIELDW, 30, tc[i], true)
+      ry = ry + 34
+    end
+    rowLabel("Channel Range", R, ry); edit("TestChannelRange", R + FX, ry); ry = ry + ROW
+    rowLabel("Cycle (ms)", R, ry)
+    layout["TestCycleMS"] = { Style = "Text", Color = { 210, 210, 210 }, StrokeColor = C.stroke,
+      StrokeWidth = 1, FontSize = 12, HTextAlign = "Center", Position = { R + FX, ry }, Size = { 100, ROW - 2 } }
+
+    -- Update
+    y = y + tmH + 10
+    local upH = 40 + 3 * ROW + 34 + 12
+    group("Update", R, y, GW, upH)
+    ry = y + 38
+    rowLabel("Update Status", R, ry); ind("UpdateStatus", R + FX, ry); ry = ry + ROW
+    rowLabel("Upgrade Available", R, ry); ledCtl("UpgradeAvailable", R + FX, ry, C.red); ry = ry + ROW
+    rowLabel("Update In Progress", R, ry); ledCtl("UpdateInProgress", R + FX, ry, C.amber); ry = ry + ROW + 4
+    btn("Upgrade", "Upgrade", R + FX, ry, FIELDW, 28, "Trigger", C.red)
+
+    table.insert(graphics, { Type = "Label", Text = "Backups, commands, power: see Tools page",
+      FontSize = 11, Color = C.grey, HTextAlign = "Center",
+      Position = { R, y + upH + 10 }, Size = { GW, 18 } })
+
+  else
+    -- =========================== TOOLS PAGE ==================================
+    local W, H = 1110, 640
+    background(W, H)
+    table.insert(graphics, { Type = "Label", Text = "FPP Tools", FontStyle = "Bold", FontSize = 28,
+      Color = C.white, HTextAlign = "Left", Position = { 20, 10 }, Size = { 400, 40 } })
+    btn("RefreshLists", "Refresh All Lists", 870, 16, 220, 30, "Trigger", C.grey)
+
+    local L, R, GW = 10, 570, 530
+    local bw = 100
+
+    -- Commands / Presets / Scripts / Events
+    local y = 60
+    local cH = 40 + 8 * (ROW + 4) + 12
+    group("Commands", L, y, GW, cH)
+    local ry = y + 38
+    local cw = FIELDW - bw - 6
+    rowLabel("Command", L, ry); combo("CommandList", L + FX, ry, FIELDW); ry = ry + ROW + 4
+    rowLabel("Args (comma sep.)", L, ry); edit("CommandArgs", L + FX, ry, cw)
+    btn("RunCommand", "Run", L + FX + cw + 6, ry, bw, ROW - 2, "Trigger", C.green); ry = ry + ROW + 4
+    rowLabel("Result", L, ry); ind("CommandResult", L + FX, ry, FIELDW, 2 * ROW - 2, { WordWrap = true })
+    ry = ry + 2 * ROW + 4
+    rowLabel("Preset", L, ry); combo("PresetList", L + FX, ry, cw)
+    btn("RunPreset", "Run", L + FX + cw + 6, ry, bw, ROW - 2, "Trigger", C.green); ry = ry + ROW + 4
+    rowLabel("Script", L, ry); combo("ScriptList", L + FX, ry, cw)
+    btn("RunScript", "Run", L + FX + cw + 6, ry, bw, ROW - 2, "Trigger", C.green); ry = ry + ROW + 4
+    rowLabel("Event", L, ry); combo("EventList", L + FX, ry, cw)
+    btn("TriggerEvent", "Trigger", L + FX + cw + 6, ry, bw, ROW - 2, "Trigger", C.green)
+
+    -- MultiSync
+    y = y + cH + 10
+    local msH = 40 + 3 * ROW + 12
+    group("MultiSync", L, y, GW, msH)
+    ry = y + 38
+    rowLabel("Systems", L, ry); ind("MultiSyncSystems", L + FX, ry, FIELDW, 3 * ROW - 2, { WordWrap = true })
+
+    -- Backups
+    y = 60
+    local bH = 40 + 6 * (ROW + 4) + 12
+    group("Backups", R, y, GW, bH)
+    ry = y + 38
+    rowLabel("Backup File", R, ry); combo("BackupList", R + FX, ry, cw)
+    btn("RefreshBackups", "Refresh", R + FX + cw + 6, ry, bw, ROW - 2, "Trigger", C.grey); ry = ry + ROW + 4
+    rowLabel("Config", R, ry)
+    btn("BackupController", "Backup", R + FX, ry, FIELDW / 2 - 3, ROW, "Trigger", C.green)
+    btn("RestoreController", "Restore", R + FX + FIELDW / 2 + 3, ry, FIELDW / 2 - 3, ROW, "Trigger", C.darkred)
+    ry = ry + ROW + 8
+    rowLabel("Last Backup", R, ry); ind("LastBackupDate", R + FX, ry); ry = ry + ROW + 4
+    rowLabel("Status", R, ry); ind("BackupStatus", R + FX, ry, FIELDW, 2 * ROW - 2, { WordWrap = true })
+
+    -- Power
+    y = y + bH + 10
+    local pH = 40 + 52 + 8 + 44 + 12 + 18
+    group("Power", R, y, GW, pH)
+    ry = y + 38
+    rowLabel("Arm Power Actions", R, ry + 14)
+    btn("PowerArm", "ARM", R + FX, ry, FIELDW, 48, "Toggle", C.amber, C.grey, 16); ry = ry + 56
+    local pw = (GW - 30) / 3
+    btn("RestartFPPD", "Restart FPPD", R + 10, ry, pw - 4, 40, "Trigger", C.red)
+    btn("Reboot", "Reboot", R + 10 + pw, ry, pw - 4, 40, "Trigger", C.red)
+    btn("Shutdown", "Shutdown", R + 10 + 2 * pw, ry, pw - 4, 40, "Trigger", C.darkred)
+    ry = ry + 44
+    table.insert(graphics, { Type = "Label", Text = "Power actions require ARM (auto-disarms after 10 s)",
+      FontSize = 11, Color = C.grey, HTextAlign = "Center", Position = { R, ry }, Size = { GW, 16 } })
+  end
+
+  -- Fit the background to the content so the page grows with added controls.
+  local maxX, maxY = 0, 0
+  local function extend(item)
+    if item ~= bgBox and item.Position and item.Size then
+      maxX = math.max(maxX, item.Position[1] + item.Size[1])
+      maxY = math.max(maxY, item.Position[2] + item.Size[2])
+    end
+  end
+  for _, item in ipairs(graphics) do extend(item) end
+  for _, item in pairs(layout) do extend(item) end
+  bgBox.Size = { maxX + 10, maxY + 10 }
+
+  return layout, graphics
+end
+
+-- Runtime ---------------------------------------------------------------
+if Controls then
+-----------------------------------------------------------------------------------------------------------------------------------------
+--      Falcon Pi Player runtime (body of `if Controls then ... end`)      --
+-----------------------------------------------------------------------------------------------------------------------------------------
+
+json = require("rapidjson")
+
+-----------------------------------------------------------------------------------------------------------------------------------------
+--      Setup / state      --
+-----------------------------------------------------------------------------------------------------------------------------------------
+
+StatusState = { OK = 0, COMPROMISED = 1, FAULT = 2, NOTPRESENT = 3, MISSING = 4, INITIALIZING = 5 }
+
+POLL_FAIL_LIMIT   = 3     -- consecutive missed polls before Fault - No Response
+BACKOFF_INTERVAL  = 30    -- seconds between polls while FPP is unreachable
+SLOW_EVERY        = 12    -- slow lists refresh every Nth poll
+FPPD_DOWN_GRACE   = 90    -- seconds fppd may report "not running" (restart) before Fault
+SUPPRESS_SECONDS  = 15    -- ignore faults after a restart / mode change
+VOLUME_HOLD       = 2     -- seconds to ignore polled volume after user input
+ARM_SECONDS       = 10    -- PowerArm auto-disarm
+
+state = {
+  fails = 0,
+  pollCount = 0,
+  needLists = true,
+  busy = false,
+  busySince = 0,
+  mode = nil,           -- last polled mode_name
+  multisync = nil,      -- last known multisync enabled state
+  testOn = false,       -- last test mode state we sent
+  volume = nil,         -- last polled/sent volume
+  volumeUser = 0,       -- os.time() of last user volume change
+  playlist = nil,       -- last polled current playlist
+  armToken = 0,
+  backupDirs = {},      -- backup filename -> directory name
+  updateAvailable = false,
+}
+RebootTimeout = false
+Tick = Timer.New()
+tickInterval = nil
+
+-----------------------------------------------------------------------------------------------------------------------------------------
+--      Helpers      --
+-----------------------------------------------------------------------------------------------------------------------------------------
+
+-- Safe nested field access: g(t, "a", "b") -> t.a.b or nil
+function g(t, ...)
+  for _, k in ipairs({...}) do
+    if type(t) ~= "table" then return nil end
+    t = t[k]
+  end
+  return t
+end
+
+function now() return os.time() end
+
+function propValue(name)
+  local p = Properties[name]
+  if not p then return nil end
+  return p.Value
+end
+
+-- Debug print gated by the "Debug Print" property.
+-- kind: "tx", "rx" or "fn"
+function dbg(kind, ...)
+  local lvl = propValue("Debug Print") or "None"
+  local show = false
+  if lvl == "All" then show = true
+  elseif kind == "tx" and (lvl == "Tx" or lvl == "Tx/Rx") then show = true
+  elseif kind == "rx" and (lvl == "Rx" or lvl == "Tx/Rx") then show = true
+  elseif kind == "fn" and lvl == "Function Calls" then show = true end
+  if show then print(...) end
+end
+
+function decode(s)
+  if type(s) ~= "string" or s == "" then return nil end
+  local ok, res = pcall(json.decode, s)
+  if ok then return res end
+  return nil
+end
+
+function encode(t)
+  local ok, res = pcall(json.encode, t)
+  if ok then return res end
+  return "{}"
+end
+
+-- Percent-encode a path segment (playlist names with spaces etc.)
+function enc(s)
+  return (tostring(s):gsub("[^%w%-_%.~]", function(c) return string.format("%%%02X", string.byte(c)) end))
+end
+
+function trim(s) return (tostring(s or ""):gsub("^%s+", ""):gsub("%s+$", "")) end
+
+-- Normalised base URL, or nil when the IP control is empty
+function baseUrl()
+  local s = trim(Controls.IPAddress.String)
+  if s == "" then return nil end
+  if not s:match("^%a[%w+.-]*://") then s = "http://" .. s end
+  s = s:gsub("/+$", "")
+  return s
+end
+
+function isOk(code) return type(code) == "number" and code >= 200 and code < 300 end
+
+function setIfChanged(ctl, field, v)
+  if ctl[field] ~= v then ctl[field] = v end
+end
+
+function setFrac(ctl, f)
+  if type(f) ~= "number" then return end
+  if f ~= f then f = 0 end
+  if f < 0 then f = 0 elseif f > 1 then f = 1 end
+  pcall(function() ctl.String = string.format("%d%%", math.floor(f * 100 + 0.5)) end)
+  ctl.Position = f
+end
+
+function fmtTime(sec)
+  sec = tonumber(sec)
+  if not sec or sec < 0 then return "" end
+  sec = math.floor(sec)
+  return string.format("%02d:%02d", math.floor(sec / 60), sec % 60)
+end
+
+function bytes2frac(free, total)
+  free, total = tonumber(free), tonumber(total)
+  if not free or not total or total <= 0 then return nil end
+  return 1 - free / total
+end
+
+function joinList(t, sep)
+  if type(t) ~= "table" then return tostring(t or "") end
+  local out = {}
+  for _, v in ipairs(t) do out[#out + 1] = tostring(v) end
+  return table.concat(out, sep or ", ")
+end
+
+-- Only writes when the status actually changes, so repeated polls in the same
+-- state (e.g. an offline player) don't generate log noise.
+function setStatus(code, text)
+  if Controls.Status.Value ~= code then Controls.Status.Value = code end
+  if Controls.Status.String ~= text then Controls.Status.String = text end
+end
+
+-- Convert a list of strings or {name=...} tables into a sorted list of strings
+function nameList(data)
+  local out = {}
+  if type(data) ~= "table" then return out end
+  for k, v in pairs(data) do
+    if type(v) == "string" then out[#out + 1] = v
+    elseif type(v) == "table" then
+      local n = v.name or v.Name or v.playlistName
+      if type(n) == "string" then out[#out + 1] = n end
+    elseif type(k) == "string" and type(v) ~= "table" then
+      out[#out + 1] = k
+    end
+  end
+  table.sort(out)
+  return out
+end
+
+-----------------------------------------------------------------------------------------------------------------------------------------
+--      HTTP layer      --
+-----------------------------------------------------------------------------------------------------------------------------------------
+
+-- api(method, path, opts)
+--   opts.body    string or table (tables are JSON encoded; numbers are tostring'd)
+--   opts.ctype   Content-Type for POST/PUT ("application/json" default for tables, "text/plain" for strings)
+--   opts.timeout seconds
+--   opts.cb      function(ok, code, decoded, rawData, err)
+-- returns true if a request was sent, false if there is no IP configured
+function api(method, path, opts)
+  opts = opts or {}
+  local base = baseUrl()
+  if not base then return false end
+  method = method:upper()
+  local url = base .. path
+  local function handler(tbl, code, data, err, headers)
+    dbg("rx", string.format("[FPP] <- %s %s code=%s err=%s data=%s", method, path, tostring(code), tostring(err), tostring(data)))
+    if opts.cb then opts.cb(isOk(code), code, decode(data), data, err) end
+  end
+  if method == "GET" then
+    dbg("tx", string.format("[FPP] -> GET %s", url))
+    HttpClient.Download { Url = url, Timeout = opts.timeout or 30, EventHandler = handler }
+  else
+    local body, ctype = opts.body, opts.ctype
+    if type(body) == "table" then
+      body = encode(body)
+      ctype = ctype or "application/json"
+    else
+      body = tostring(body == nil and "" or body)
+      ctype = ctype or "text/plain"
+    end
+    dbg("tx", string.format("[FPP] -> %s %s %s", method, url, body))
+    HttpClient.Upload {
+      Url = url, Method = method, Data = body,
+      Headers = { ["Content-Type"] = ctype },
+      Timeout = opts.timeout or 30,
+      EventHandler = handler,
+    }
+  end
+  return true
+end
+
+-- Generic fire-and-forget logger callback
+function logResult(what)
+  return function(ok, code, decoded, raw, err)
+    dbg("fn", string.format("[FPP] %s -> %s", what, tostring(code)))
+  end
+end
+
+function suppressFaults()
+  RebootTimeout = true
+  Timer.CallAfter(function() RebootTimeout = false end, SUPPRESS_SECONDS)
+end
+
+function restartFPPD(quick)
+  dbg("fn", "[FPP] restartFPPD")
+  suppressFaults()
+  api("GET", "/api/system/fppd/restart" .. (quick and "?quick=1" or ""), { cb = logResult("restart") })
+end
+
+-----------------------------------------------------------------------------------------------------------------------------------------
+--      Slow lists      --
+-----------------------------------------------------------------------------------------------------------------------------------------
+
+function refreshPlaylists()
+  api("GET", "/api/playlists/playable", { cb = function(ok, code, d)
+    if not ok or type(d) ~= "table" then return end
+    local list = nameList(d)
+    Controls.Playlists.Choices = list
+    Controls.NotificationPlaylist.Choices = list
+  end })
+end
+
+function refreshBackups()
+  api("GET", "/api/backups/configuration/list", { cb = function(ok, code, d)
+    if not ok or type(d) ~= "table" then return end
+    local names, map, times = {}, {}, {}
+    local newest, newestT = nil, -1
+    for _, b in ipairs(d) do
+      local fn = g(b, "backup_filename")
+      if type(fn) == "string" then
+        local dir = g(b, "backup_alternative_location") and "JsonBackupsAlternate" or "JsonBackups"
+        if not map[fn] then names[#names + 1] = fn end
+        map[fn] = dir
+        local t = tonumber(g(b, "backup_time_unix")) or 0
+        times[fn] = t
+        if t > newestT then newestT = t; newest = g(b, "backup_time") end
+      end
+    end
+    table.sort(names, function(a, b) return (times[a] or 0) > (times[b] or 0) end)  -- newest first
+    state.backupDirs = map
+    Controls.BackupList.Choices = names
+    if (Controls.BackupList.String == "" or not map[Controls.BackupList.String]) and names[1] then
+      Controls.BackupList.String = names[1]
+    end
+    if newest then Controls.LastBackupDate.String = tostring(newest) end
+  end })
+end
+
+function refreshCommands()
+  api("GET", "/api/commands", { cb = function(ok, code, d)
+    if ok and type(d) == "table" then Controls.CommandList.Choices = nameList(d) end
+  end })
+end
+
+function refreshPresets()
+  api("GET", "/api/commandPresets?names=true", { cb = function(ok, code, d)
+    if ok and type(d) == "table" then Controls.PresetList.Choices = nameList(d) end
+  end })
+end
+
+function refreshScripts()
+  api("GET", "/api/scripts", { cb = function(ok, code, d)
+    if ok and type(d) == "table" then Controls.ScriptList.Choices = nameList(d) end
+  end })
+end
+
+-- Events come back either as an array of {id,name} or an object keyed by id
+function refreshEvents()
+  api("GET", "/api/events", { cb = function(ok, code, d)
+    if not ok or type(d) ~= "table" then return end
+    local out = {}
+    for k, v in pairs(d) do
+      local id, name
+      if type(v) == "table" then
+        id = v.id or (type(k) == "string" and k) or nil
+        name = v.name or v.desc or v.description
+      elseif type(v) == "string" then
+        id = (type(k) == "string") and k or v
+        name = (type(k) == "string") and v or nil
+      end
+      if id then out[#out + 1] = tostring(id) .. ((name and name ~= "") and (" - " .. tostring(name)) or "") end
+    end
+    table.sort(out)
+    Controls.EventList.Choices = out
+  end })
+end
+
+function setWarnings(list)
+  if type(list) ~= "table" then return end
+  local out = {}
+  for _, w in ipairs(list) do
+    if type(w) == "table" then w = w.message or w.warning or encode(w) end
+    out[#out + 1] = tostring(w)
+  end
+  Controls.Warnings.String = table.concat(out, "; ")
+  Controls.WarningCount.Value = #out
+end
+
+function refreshWarnings()
+  api("GET", "/api/fppd/warnings", { cb = function(ok, code, d)
+    if ok and type(d) == "table" then setWarnings(d) end
+  end })
+end
+
+function refreshMultiSync()
+  api("GET", "/api/fppd/multiSyncSystems", { cb = function(ok, code, d)
+    if not ok or type(d) ~= "table" then return end
+    local list = d.systems or d.Systems or d
+    local names = {}
+    if type(list) == "table" then
+      for _, s in pairs(list) do
+        if type(s) == "table" then
+          names[#names + 1] = tostring(s.hostname or s.hostName or s.address or s.ip or "?")
+        elseif type(s) == "string" then
+          names[#names + 1] = s
+        end
+      end
+    end
+    table.sort(names)
+    if #names == 0 then
+      Controls.MultiSyncSystems.String = "0 systems"
+    else
+      Controls.MultiSyncSystems.String = string.format("%d system%s: %s", #names, #names == 1 and "" or "s", table.concat(names, ", "))
+    end
+  end })
+end
+
+-- Pick the MAC of the interface we are actually talking to: the one holding the configured IP,
+-- otherwise the best interface that is up (wired before wireless).
+function selectMac(list, host)
+  local best, bestScore = nil, 0
+  for _, iface in ipairs(list) do
+    if type(iface) == "table" and iface.link_type == "ether" and type(iface.address) == "string" then
+      local name = tostring(iface.ifname or "")
+      local score = 1
+      if iface.operstate == "UP" then score = score + 10 end
+      if name:match("^eth") or name:match("^en") then score = score + 2
+      elseif name:match("^wl") then score = score + 1 end
+      local hasIPv4 = false
+      for _, a in ipairs(type(iface.addr_info) == "table" and iface.addr_info or {}) do
+        if a.family == "inet" then hasIPv4 = true end
+        if a["local"] == host then score = score + 100 end
+      end
+      if hasIPv4 then score = score + 20 end
+      if score > bestScore then best, bestScore = iface.address, score end
+    end
+  end
+  return best
+end
+
+function refreshNetwork()
+  local url = baseUrl()
+  if not url then return end
+  local host = url:gsub("^%a[%w+.-]*://", ""):gsub("/.*$", ""):gsub(":%d+$", "")
+  api("GET", "/api/network/interface", { cb = function(ok, code, d)
+    if not ok or type(d) ~= "table" or url ~= baseUrl() then return end
+    local mac = selectMac(d, host)
+    if mac then Controls.FPP_MAC.String = mac end
+  end })
+end
+
+function applyUpdateActivity(d)
+  local inProg = g(d, "inProgress") == true
+  Controls.UpdateInProgress.Boolean = inProg
+  if inProg then
+    local stage = g(d, "stage") or g(d, "kind") or "working"
+    Controls.UpdateStatus.String = "Updating: " .. tostring(stage)
+    Controls.Upgrade.IsDisabled = true
+  elseif g(d, "failed") == true then
+    Controls.UpdateStatus.String = "Update failed"
+  end
+end
+
+function refreshUpdate()
+  api("GET", "/api/system/updateStatus", { cb = function(ok, code, d)
+    if not ok or type(d) ~= "table" then return end
+    local avail = g(d, "commitUpdateAvailable") == true or g(d, "branchUpgradeAvailable") == true
+    state.updateAvailable = avail
+    Controls.UpgradeAvailable.Boolean = avail
+    Controls.Upgrade.IsDisabled = not avail or Controls.UpdateInProgress.Boolean
+    local text
+    if g(d, "isEndOfLife") == true then text = "End of life"
+    elseif avail and g(d, "isMajorVersionUpgrade") == true then text = "Major version upgrade available"
+    elseif avail then text = "Update available"
+    else text = "Up to date" end
+    if not Controls.UpdateInProgress.Boolean then Controls.UpdateStatus.String = text end
+  end })
+  api("GET", "/api/system/updateActivity", { cb = function(ok, code, d)
+    if ok and type(d) == "table" then applyUpdateActivity(d) end
+  end })
+end
+
+function refreshLists()
+  dbg("fn", "[FPP] refreshLists")
+  refreshPlaylists()
+  refreshCommands()
+  refreshPresets()
+  refreshScripts()
+  refreshEvents()
+  refreshBackups()
+  refreshWarnings()
+  refreshMultiSync()
+  refreshUpdate()
+  state.needLists = false
+end
+
+-----------------------------------------------------------------------------------------------------------------------------------------
+--      Status polling      --
+-----------------------------------------------------------------------------------------------------------------------------------------
+
+function setTickInterval(sec)
+  if tickInterval ~= sec then
+    tickInterval = sec
+    Tick:Stop()
+    Tick:Start(sec)
+  end
+end
+
+function normalInterval()
+  local v = tonumber(Controls.PollInterval.Value) or 5
+  if v < 2 then v = 2 elseif v > 120 then v = 120 end
+  return v
+end
+
+function clearSchedule(includeNext)
+  Controls.ScheduledStartTime.String = ""
+  Controls.ActualStartTime.String = ""
+  Controls.CurrentStopTime.String = ""
+  if includeNext then
+    Controls.NextPlaylist.String = ""
+    Controls.NextStartTime.String = ""
+  end
+end
+
+function applyStatus(d)
+  local fppdUp = d.fppd == "running"
+  if fppdUp then
+    state.fppdDownSince = nil
+  else
+    -- fppd restarts during show pushes / controller updates; hold the last known state
+    -- until it has been down longer than FPPD_DOWN_GRACE seconds.
+    state.fppdDownSince = state.fppdDownSince or now()
+    if (now() - state.fppdDownSince) < FPPD_DOWN_GRACE then return end
+  end
+  Controls.FPPDRunning.Boolean = fppdUp
+  Controls.FPPDRunning.Color = fppdUp and "#4080FF00" or "#80FF0000"
+
+  local mode = g(d, "mode_name")
+  if type(mode) == "string" then
+    Controls.Mode.String = mode
+    if mode ~= state.mode then
+      state.mode = mode
+      Controls.SetMode.String = mode
+    end
+  end
+
+  if not fppdUp then
+    setStatus(StatusState.FAULT, "FPPD Not Running")
+    return
+  end
+
+  local st = tostring(g(d, "status_name") or "")
+  Controls.FPPstatus.String = st
+  setStatus(StatusState.OK, string.format("OK - %s %s", tostring(mode or "?"), st))
+
+  -- Now playing
+  local pl = g(d, "current_playlist", "playlist")
+  Controls.CurrentPlaylist.String = tostring(pl or "")
+  if type(pl) == "string" and pl ~= "" and pl ~= state.playlist then
+    Controls.Playlists.String = pl
+  end
+  state.playlist = pl
+  local idx, cnt = tonumber(g(d, "current_playlist", "index")), tonumber(g(d, "current_playlist", "count"))
+  if idx and cnt and cnt > 0 then
+    Controls.PlaylistItem.String = string.format("%d / %d", idx, cnt)
+  else
+    Controls.PlaylistItem.String = ""
+  end
+  Controls.SequenceName.String = tostring(g(d, "current_sequence") or "")
+  Controls.MediaName.String = tostring(g(d, "current_song") or "")
+
+  local played, remain = tonumber(g(d, "seconds_played")), tonumber(g(d, "seconds_remaining"))
+  Controls.ElapsedTime.String = tostring(g(d, "time_elapsed") or fmtTime(played))
+  Controls.RemainingTime.String = tostring(g(d, "time_remaining") or fmtTime(remain))
+  if played and remain and (played + remain) > 0 then
+    Controls.Time.Position = math.max(0, math.min(1, played / (played + remain)))
+  else
+    Controls.Time.Position = 0
+  end
+
+  -- Pause / repeat feedback (handlers compare against the control so these are harmless)
+  Controls.Pause.Boolean = (st == "paused")
+
+  -- Schedule
+  local sch = g(d, "scheduler")
+  local sst = g(sch, "status")
+  if sst and sst ~= "idle" and sst ~= "manual" then
+    Controls.ScheduledStartTime.String = tostring(g(sch, "currentPlaylist", "scheduledStartTimeStr") or "")
+    Controls.ActualStartTime.String = tostring(g(sch, "currentPlaylist", "actualStartTimeStr") or "")
+    Controls.CurrentStopTime.String = tostring(g(sch, "currentPlaylist", "actualEndTimeStr") or g(sch, "currentPlaylist", "scheduledEndTimeStr") or "")
+  else
+    clearSchedule(false)
+  end
+  Controls.NextPlaylist.String = tostring(g(sch, "nextPlaylist", "playlistName") or "")
+  Controls.NextStartTime.String = tostring(g(sch, "nextPlaylist", "scheduledStartTimeStr") or "")
+
+  -- MultiSync feedback
+  local ms = g(d, "multisync")
+  if ms ~= nil then
+    local b = (ms == true or ms == 1 or ms == "1" or ms == "true")
+    state.multisync = b
+    Controls.SendMultiSync.Boolean = b
+  end
+
+  -- Volume feedback (ignore while the user is dragging)
+  local vol = tonumber(g(d, "volume"))
+  if vol and (now() - state.volumeUser) >= VOLUME_HOLD then
+    state.volume = vol
+    Controls.Volume.Value = vol
+  end
+
+  -- Warnings, if the status carries them
+  if type(d.warnings) == "table" then setWarnings(d.warnings) end
+
+  -- System information
+  local av = g(d, "advancedView")
+  if type(av) == "table" then
+    Controls.FPP_Version.String = tostring(av.Version or "")
+    Controls.FPP_Hostname.String = tostring(av.HostName or "")
+    Controls.FPP_Description.String = tostring(av.HostDescription or "")
+    Controls.FPP_OSVersion.String = tostring(av.OSVersion or "")
+    Controls.FPP_GitVersion.String = tostring(av.LocalGitVersion or "")
+    Controls.FPP_HostType.String = tostring(av.Variant or "")
+    Controls.FPP_Branch.String = tostring(av.Branch or "")
+    Controls.FPP_Kernel.String = tostring(av.Kernel or "")
+    Controls.FPP_Uptime.String = tostring(g(av, "Utilization", "Uptime") or "")
+    Controls.FPP_IPs.String = joinList(av.IPs)
+    local mem = tonumber(g(av, "Utilization", "Memory"))
+    if mem then setFrac(Controls.FPP_Memory, mem / 100) end
+    local cpu = tonumber(g(av, "Utilization", "CPU"))
+    if cpu then setFrac(Controls.FPP_CPU, cpu / 100) end
+    local root = bytes2frac(g(av, "Utilization", "Disk", "Root", "Free"), g(av, "Utilization", "Disk", "Root", "Total"))
+    if root then setFrac(Controls.FPP_RootDisk, root) end
+    local media = bytes2frac(g(av, "Utilization", "Disk", "Media", "Free"), g(av, "Utilization", "Disk", "Media", "Total"))
+    if media then setFrac(Controls.FPP_MediaDisk, media) end
+  end
+end
+
+function pollFailed()
+  if RebootTimeout then
+    setStatus(StatusState.COMPROMISED, "Restarting FPPD...")
+    return
+  end
+  state.fails = state.fails + 1
+  -- Tolerate missed polls: keep the last known state until POLL_FAIL_LIMIT misses in a row.
+  if state.fails < POLL_FAIL_LIMIT then return end
+  -- Only act on the transition into fault; later misses change nothing.
+  if state.fails == POLL_FAIL_LIMIT then
+    Controls.FPPDRunning.Boolean = false
+    Controls.FPPDRunning.Color = "#80FF0000"
+    setStatus(StatusState.FAULT, "Fault - No Response from FPP")
+    setTickInterval(BACKOFF_INTERVAL)
+  end
+end
+
+function poll()
+  dbg("fn", "[FPP] poll")
+  if not baseUrl() then
+    setStatus(StatusState.NOTPRESENT, "No IP address set")
+    return
+  end
+  if state.busy and (now() - state.busySince) < 20 then return end
+  state.busy = true
+  state.busySince = now()
+  api("GET", "/api/system/status", { timeout = 10, cb = function(ok, code, d)
+    state.busy = false
+    if not ok or type(d) ~= "table" then
+      pollFailed()
+      return
+    end
+    if state.fails >= POLL_FAIL_LIMIT or tickInterval ~= normalInterval() then
+      setTickInterval(normalInterval())
+    end
+    if state.fails > 0 then state.needLists = true end
+    state.fails = 0
+    applyStatus(d)
+    state.pollCount = state.pollCount + 1
+    if state.needLists then
+      refreshNetwork()
+      refreshLists()
+    elseif state.pollCount % SLOW_EVERY == 0 then
+      if Controls.FPP_MAC.String == "" then refreshNetwork() end -- retry if the connect query failed
+      refreshLists()
+    elseif Controls.UpdateInProgress.Boolean then
+      api("GET", "/api/system/updateActivity", { cb = function(ok2, c2, d2)
+        if ok2 and type(d2) == "table" then applyUpdateActivity(d2) end
+      end })
+    end
+  end })
+end
+
+Tick.EventHandler = poll
+
+-----------------------------------------------------------------------------------------------------------------------------------------
+--      Playback      --
+-----------------------------------------------------------------------------------------------------------------------------------------
+
+function startPlaylist(name, rep)
+  name = trim(name)
+  if name == "" then return end
+  dbg("fn", "[FPP] startPlaylist " .. name)
+  local r = rep and "true" or "false"
+  if name:lower():match("%.fseq$") then
+    api("POST", "/api/command", { body = { command = "Start Playlist", args = { name, rep and true or false, false } },
+      cb = logResult("start fseq") })
+  else
+    api("GET", "/api/playlist/" .. enc(name) .. "/start/" .. r .. "/false", { cb = logResult("start playlist") })
+  end
+end
+
+Controls.Play.EventHandler = function()
+  startPlaylist(Controls.Playlists.String, Controls.Repeat.Boolean)
+end
+Controls.Stop.EventHandler = function()
+  api("GET", "/api/playlists/stop", { cb = logResult("stop") })
+end
+Controls.StopGraceful.EventHandler = function()
+  api("GET", "/api/playlists/stopgracefully", { cb = logResult("stop graceful") })
+end
+Controls.StopAfterLoop.EventHandler = function()
+  api("GET", "/api/playlists/stopgracefullyafterloop", { cb = logResult("stop after loop") })
+end
+Controls.Pause.EventHandler = function(ctl)
+  api("GET", ctl.Boolean and "/api/playlists/pause" or "/api/playlists/resume", { cb = logResult("pause/resume") })
+end
+Controls.Repeat.EventHandler = function(ctl)
+  api("GET", "/api/playlist/repeat/" .. (ctl.Boolean and "1" or "0"), { cb = logResult("repeat") })
+end
+
+Controls.Volume.EventHandler = function(ctl)
+  local v = math.floor((tonumber(ctl.Value) or 0) + 0.5)
+  if state.volume == v then return end      -- echo of a polled update
+  state.volume = v
+  state.volumeUser = now()
+  api("POST", "/api/system/volume", { body = { volume = v }, cb = logResult("volume") })
+end
+
+Controls.RefreshPlaylists.EventHandler = refreshPlaylists
+
+-----------------------------------------------------------------------------------------------------------------------------------------
+--      Player mode / MultiSync      --
+-----------------------------------------------------------------------------------------------------------------------------------------
+
+Controls.SetMode.Choices = { "player", "remote" }
+
+function setFppMode(mode)
+  if mode ~= "player" and mode ~= "remote" then return end
+  dbg("fn", "[FPP] setFppMode " .. mode)
+  suppressFaults()
+  state.mode = mode
+  api("PUT", "/api/settings/fppMode", { body = mode, ctype = "text/plain", cb = function(ok)
+    restartFPPD(false)
+  end })
+end
+
+Controls.SetMode.EventHandler = function(ctl)
+  local m = trim(ctl.String)
+  if m == state.mode then return end
+  setFppMode(m)
+end
+
+Controls.SendMultiSync.EventHandler = function(ctl)
+  local b = ctl.Boolean
+  if state.multisync == b then return end
+  state.multisync = b
+  suppressFaults()
+  api("PUT", "/api/settings/MultiSyncEnabled", { body = b and "1" or "0", ctype = "text/plain", cb = function()
+    restartFPPD(true)
+  end })
+end
+
+-----------------------------------------------------------------------------------------------------------------------------------------
+--      Test mode      --
+-----------------------------------------------------------------------------------------------------------------------------------------
+
+Controls.TestPattern.Choices = { "Solid Color", "RGB Chase", "RGB Cycle" }
+
+function buildTest(enabled)
+  local pat = Controls.TestPattern.String
+  local range = trim(Controls.TestChannelRange.String)
+  if range == "" then range = "1-8388608" end
+  local cycle = math.floor(tonumber(Controls.TestCycleMS.Value) or 1000)
+  local t = {
+    enabled = enabled and 1 or 0,
+    channelSet = range,
+    channelSetType = "channelRange",
+  }
+  if pat == "RGB Chase" then
+    t.mode = "RGBChase"; t.subMode = "RGBChase-RGB"; t.cycleMS = cycle; t.colorPattern = "FF000000FF000000FF"
+  elseif pat == "RGB Cycle" then
+    t.mode = "RGBCycle"; t.subMode = "RGBCycle-RGB"; t.cycleMS = cycle; t.colorPattern = "FF000000FF000000FF"
+  else
+    t.mode = "RGBFill"
+    t.color1 = math.floor(tonumber(Controls.TestColor[1].Value) or 0)
+    t.color2 = math.floor(tonumber(Controls.TestColor[2].Value) or 0)
+    t.color3 = math.floor(tonumber(Controls.TestColor[3].Value) or 0)
+  end
+  return t
+end
+
+function setTest(enabled)
+  dbg("fn", "[FPP] setTest " .. tostring(enabled))
+  state.testOn = enabled and true or false
+  Controls.TestMode.Boolean = state.testOn
+  api("POST", "/api/testmode", { body = buildTest(enabled), cb = logResult("testmode") })
+end
+
+Controls.TestMode.EventHandler = function(ctl)
+  if ctl.Boolean == state.testOn then return end
+  setTest(ctl.Boolean)
+end
+
+for _, ctl in ipairs(Controls.TestColor) do
+  ctl.EventHandler = function() setTest(true) end   -- changing colour turns test mode on
+end
+function repostIfOn() if state.testOn then setTest(true) end end
+Controls.TestPattern.EventHandler = repostIfOn
+Controls.TestChannelRange.EventHandler = repostIfOn
+Controls.TestCycleMS.EventHandler = repostIfOn
+
+-----------------------------------------------------------------------------------------------------------------------------------------
+--      Update      --
+-----------------------------------------------------------------------------------------------------------------------------------------
+
+-- NOTE: the OpenAPI spec documents no endpoint that triggers an upgrade; /manualUpdate.php is the legacy
+-- web UI page the original plugin used, so it is retained here.
+function triggerUpdate()
+  Controls.Upgrade.IsDisabled = true
+  Controls.UpdateStatus.String = "Updating: starting"
+  api("GET", "/manualUpdate.php", { cb = logResult("manualUpdate") })
+end
+Controls.Upgrade.EventHandler = triggerUpdate
+
+-----------------------------------------------------------------------------------------------------------------------------------------
+--      Backups      --
+-----------------------------------------------------------------------------------------------------------------------------------------
+
+function backup()
+  dbg("fn", "[FPP] backup")
+  Controls.BackupStatus.String = "Backup in progress..."
+  api("POST", "/api/backups/configuration", {
+    body = "Q-SYS Automated Backup - " .. os.date("%Y-%m-%d %H:%M:%S"), ctype = "text/plain",
+    cb = function(ok, code, d)
+      if ok and g(d, "success") == true then
+        local path = tostring(g(d, "backup_file_path") or "")
+        local file = path:match("([^/]+)$") or path
+        Controls.LastBackupDate.String = os.date("%Y-%m-%d %H:%M:%S")
+        Controls.BackupStatus.String = "Backup created: " .. file
+        refreshBackups()
+        -- ShowMonGit flow: fetch the backup and hand it to the Git plugin after a small random delay
+        if file ~= "" then
+          api("GET", "/api/backups/configuration/JsonBackups/" .. enc(file), { cb = function(ok2, c2, d2, raw)
+            if not ok2 then return end
+            local msg = {
+              Command = "Commit",
+              Args = {
+                Filename = Controls.FPP_Hostname.String,
+                CommitMsg = "Q-SYS Automated Backup - " .. os.date("%Y-%m-%d %H:%M:%S"),
+                Content = raw,
+              },
+            }
+            Timer.CallAfter(function() Notifications.Publish("ShowMonGit", msg) end,
+              math.max(1, #Controls.IPAddress.String * math.random(10)))
+          end })
+        end
+      else
+        Controls.BackupStatus.String = "Backup failed (" .. tostring(code) .. ")"
+      end
+    end })
+end
+
+Controls.BackupController.EventHandler = backup
+Controls.RefreshBackups.EventHandler = refreshBackups
+
+Controls.RestoreController.EventHandler = function()
+  local file = Controls.BackupList.String
+  local dir = state.backupDirs[file]
+  if file == "" or not dir then
+    Controls.BackupStatus.String = "Select a backup to restore"
+    return
+  end
+  Controls.BackupStatus.String = "Restoring " .. file .. "..."
+  api("POST", "/api/backups/configuration/restore/" .. enc(dir) .. "/" .. enc(file), {
+    body = "all", ctype = "text/plain",
+    cb = function(ok, code)
+      Controls.BackupStatus.String = ok and ("Restored " .. file) or ("Restore failed (" .. tostring(code) .. ")")
+    end })
+end
+
+-- ShowMonGit replies; only informational
+function GitNotEH(name, data)
+  if type(data) == "table" and data.Command == "Commit" and type(data.Results) == "table" then
+    if data.Results.Filename == Controls.FPP_Hostname.String and data.Results.Code then
+      dbg("rx", "[FPP] ShowMonGit commit: " .. tostring(data.Results.Code))
+    end
+  end
+end
+GitNotification = Notifications.Subscribe("ShowMonGit", GitNotEH)
+
+-----------------------------------------------------------------------------------------------------------------------------------------
+--      Commands, presets, scripts, events      --
+-----------------------------------------------------------------------------------------------------------------------------------------
+
+Controls.RunCommand.EventHandler = function()
+  local name = trim(Controls.CommandList.String)
+  if name == "" then return end
+  local args = {}
+  for a in (Controls.CommandArgs.String or ""):gmatch("[^,]+") do
+    local t = trim(a)
+    if t ~= "" then args[#args + 1] = t end
+  end
+  local body = { command = name }
+  if #args > 0 then body.args = args end
+  api("POST", "/api/command", { body = body, cb = function(ok, code, d, raw, err)
+    local text = tostring(raw or err or "")
+    text = text:gsub("%s+", " ")
+    Controls.CommandResult.String = (tostring(code) .. ": " .. text):sub(1, 200)
+  end })
+end
+
+Controls.RunPreset.EventHandler = function()
+  local name = trim(Controls.PresetList.String)
+  if name == "" then return end
+  api("POST", "/api/command", { body = { command = "Trigger Command Preset", args = { name } }, cb = logResult("preset") })
+end
+
+Controls.RunScript.EventHandler = function()
+  local name = trim(Controls.ScriptList.String)
+  if name == "" then return end
+  api("GET", "/api/scripts/" .. enc(name) .. "/run", { cb = logResult("script") })
+end
+
+Controls.TriggerEvent.EventHandler = function()
+  local id = Controls.EventList.String:match("^(%S+)")
+  if not id then return end
+  api("GET", "/api/events/" .. enc(id) .. "/trigger", { cb = logResult("event") })
+end
+
+Controls.RefreshLists.EventHandler = refreshLists
+
+-----------------------------------------------------------------------------------------------------------------------------------------
+--      Power (guarded)      --
+-----------------------------------------------------------------------------------------------------------------------------------------
+
+function disarm()
+  state.armToken = state.armToken + 1
+  Controls.PowerArm.Boolean = false
+end
+
+Controls.PowerArm.EventHandler = function(ctl)
+  state.armToken = state.armToken + 1
+  if ctl.Boolean then
+    local token = state.armToken
+    Timer.CallAfter(function()
+      if state.armToken == token then disarm() end
+    end, ARM_SECONDS)
+  end
+end
+
+function guarded(fn)
+  return function()
+    if not Controls.PowerArm.Boolean then return end
+    disarm()
+    fn()
+  end
+end
+
+Controls.RestartFPPD.EventHandler = guarded(function() restartFPPD(false) end)
+Controls.Reboot.EventHandler = guarded(function()
+  api("GET", "/api/system/reboot", { cb = logResult("reboot") })
+end)
+Controls.Shutdown.EventHandler = guarded(function()
+  api("GET", "/api/system/shutdown", { cb = logResult("shutdown") })
+end)
+
+-----------------------------------------------------------------------------------------------------------------------------------------
+--      Notifications      --
+-----------------------------------------------------------------------------------------------------------------------------------------
+
+function IncomingNotification(name, data)
+  dbg("fn", "[FPP] FPPNotify " .. tostring(name) .. " - " .. tostring(data))
+  if type(data) ~= "string" then return end
+  local isPlayer = Controls.Mode.String == "player"
+  if data == "Test On" then
+    Controls.TestCycleMS.Value = 1000
+    Controls.TestPattern.String = "RGB Cycle"
+    setTest(true)
+  elseif data == "Test Off" then
+    setTest(false)
+  elseif data == "Rainbow Start" then
+    if isPlayer then startPlaylist("Rainbow Test", true) end
+  elseif data == "ESTOP" then
+    if isPlayer then startPlaylist("ESTOP", true) end
+  elseif data == "Show Start" then
+    if isPlayer then startPlaylist(Controls.NotificationPlaylist.String, true) end
+  elseif data == "Show Stop" then
+    if isPlayer then api("GET", "/api/playlists/stop", { cb = logResult("show stop") }) end
+  elseif data == "Reset Mode" then
+    setFppMode(Controls.SendMultiSync.Boolean and "player" or "remote")
+  elseif data == "Brightness Low" then
+    -- Future brightness control
+  elseif data == "Update" then
+    triggerUpdate()
+  elseif data == "Backup" then
+    backup()
+  end
+end
+
+FPPNotify = Notifications.Subscribe("FPPNotify", IncomingNotification)
+
+-----------------------------------------------------------------------------------------------------------------------------------------
+--      Startup      --
+-----------------------------------------------------------------------------------------------------------------------------------------
+
+Controls.IPAddress.EventHandler = function()
+  Controls.FPP_MAC.String = "" -- may be a different player
+  state.fails = 0
+  state.needLists = true
+  state.busy = false
+  setTickInterval(normalInterval())
+  poll()
+end
+
+setStatus(StatusState.INITIALIZING, "Initializing")
+if (tonumber(Controls.PollInterval.Value) or 0) < 2 then Controls.PollInterval.Value = 5 end
+if Controls.TestChannelRange.String == "" then Controls.TestChannelRange.String = "1-8388608" end
+if (tonumber(Controls.TestCycleMS.Value) or 0) <= 0 then Controls.TestCycleMS.Value = 1000 end
+if Controls.TestPattern.String == "" then Controls.TestPattern.String = "Solid Color" end
+
+-- Poll rate is adjustable at runtime; keep the slow back-off while FPP is unreachable.
+Controls.PollInterval.EventHandler = function()
+  if state.fails < POLL_FAIL_LIMIT then setTickInterval(normalInterval()) end
+end
+
+setTickInterval(normalInterval())
+poll()
+end

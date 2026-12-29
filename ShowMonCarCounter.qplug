@@ -1,0 +1,427 @@
+-- ShowMon Lidar Car Counter - Q-SYS Plugin
+-- Light Show Network // LightShowNetwork.com
+-- Read-only: polls the counter's HTTP API and exposes the data as controls/pins.
+
+PluginInfo = {
+  Name = "Light Show Network~ShowMon Car Counter",
+  Version = "1.2.0",
+  BuildVersion = "1.2.0.0",
+  Id = "6f0d6c1e-3b7a-4f52-9a5e-2c9d4b81e7a3",
+  Author = "Light Show Network",
+  Description = "Polls a ShowMon Lidar Car Counter and exposes counts, traffic flow, sensor and schedule status."
+}
+
+function GetColor(props)
+  return { 34, 34, 34 }
+end
+
+function GetPrettyName(props)
+  return "ShowMon Car Counter " .. PluginInfo.Version
+end
+
+local PageNames = { "Main", "Hourly" }
+
+function GetPages(props)
+  local pages = {}
+  for _, name in ipairs(PageNames) do
+    table.insert(pages, { name = name })
+  end
+  return pages
+end
+
+function GetProperties()
+  return {}
+end
+
+-- { control name, label, indicator type }
+local CountFields = {
+  { "Today",     "Today",       "Text" },
+  { "Yesterday", "Yesterday",   "Text" },
+  { "Week",      "Last 7 Days", "Text" },
+  { "Total",     "All Time",    "Text" },
+}
+local SensorFields = {
+  { "Distance",   "Distance",    "Text" },
+  { "Strength",   "Strength",    "Text" },
+  { "CarPresent", "Car Present", "Led" },
+}
+local ScheduleFields = {
+  { "ScheduleValid",     "Schedule Valid",   "Led" },
+  { "ScheduleActive",    "Schedule Active",  "Led" },
+  { "ScheduleStatus",    "Schedule Status",  "Text" },
+  { "ScheduleLastFetch", "Last Fetch (UTC)", "Text" },
+  { "TestMode",          "Test Mode",        "Led" },
+  { "ManualOverride",    "Manual Override",  "Led" },
+}
+
+function GetControls(props)
+  local ctls = {
+    { Name = "IPAddress", ControlType = "Text", PinStyle = "Both", UserPin = true },
+    { Name = "Port",      ControlType = "Text", PinStyle = "Both", UserPin = true },
+    { Name = "PollRate",  ControlType = "Knob", ControlUnit = "Integer", Min = 0, Max = 300,
+      PinStyle = "Both", UserPin = true },
+    { Name = "Enable",    ControlType = "Button", ButtonType = "Toggle", PinStyle = "Both", UserPin = true },
+    { Name = "PollNow",   ControlType = "Button", ButtonType = "Trigger", PinStyle = "Input", UserPin = true },
+    { Name = "Status",    ControlType = "Indicator", IndicatorType = "Status", PinStyle = "Output", UserPin = true },
+    { Name = "Online",    ControlType = "Indicator", IndicatorType = "Led", PinStyle = "Output", UserPin = true },
+    { Name = "LastUpdate", ControlType = "Indicator", IndicatorType = "Text", PinStyle = "Output", UserPin = true },
+    { Name = "HourCount", ControlType = "Indicator", IndicatorType = "Text", Count = 24,
+      PinStyle = "Output", UserPin = true },
+    { Name = "FlowWindow", ControlType = "Knob", ControlUnit = "Integer", Min = 0, Max = 900,
+      PinStyle = "Both", UserPin = true },
+    -- A knob rather than a text indicator so the pin carries a number for logic
+    { Name = "CarsPerMinute", ControlType = "Knob", ControlUnit = "Float", Min = 0, Max = 600,
+      PinStyle = "Output", UserPin = true },
+    { Name = "WindowCars", ControlType = "Knob", ControlUnit = "Integer", Min = 0, Max = 10000,
+      PinStyle = "Output", UserPin = true },
+    { Name = "FlowReady", ControlType = "Indicator", IndicatorType = "Led", PinStyle = "Output", UserPin = true },
+  }
+  for _, group in ipairs({ CountFields, SensorFields, ScheduleFields }) do
+    for _, f in ipairs(group) do
+      table.insert(ctls, { Name = f[1], ControlType = "Indicator", IndicatorType = f[3],
+        PinStyle = "Output", UserPin = true })
+    end
+  end
+  return ctls
+end
+
+function GetControlLayout(props)
+  local layout = {}
+  local graphics = {}
+  local page = PageNames[props["page_index"].Value]
+
+  local function group(title, y, h)
+    table.insert(graphics, { Type = "GroupBox", Text = title, HTextAlign = "Left",
+      Position = { 0, y }, Size = { 360, h }, CornerRadius = 8, StrokeWidth = 1 })
+  end
+
+  local function label(text, x, y, w)
+    table.insert(graphics, { Type = "Text", Text = text, HTextAlign = "Right",
+      Position = { x, y }, Size = { w, 20 }, FontSize = 11 })
+  end
+
+  -- Read-only field: text box or LED
+  local function indicator(name, pretty, style, x, y, w)
+    if style == "Led" then
+      layout[name] = { PrettyName = pretty, Style = "Led", Position = { x, y + 2 }, Size = { 16, 16 } }
+    else
+      layout[name] = { PrettyName = pretty, Style = "Text", Position = { x, y }, Size = { w, 20 } }
+    end
+  end
+
+  if page == "Main" then
+    group("Connection", 0, 218)
+    local y = 24
+    label("IP Address", 8, y, 110)
+    layout["IPAddress"] = { PrettyName = "Setup~IP Address", Style = "Text",
+      Position = { 126, y }, Size = { 200, 20 } }
+    y = y + 24
+    label("Port", 8, y, 110)
+    layout["Port"] = { PrettyName = "Setup~Port", Style = "Text", Position = { 126, y }, Size = { 80, 20 } }
+    y = y + 24
+    label("Poll Rate (s)", 8, y, 110)
+    layout["PollRate"] = { PrettyName = "Setup~Poll Rate", Style = "Text",
+      Position = { 126, y }, Size = { 80, 20 } }
+    y = y + 24
+    label("Enable", 8, y, 110)
+    layout["Enable"] = { PrettyName = "Setup~Enable", Style = "Button", ButtonStyle = "Toggle",
+      Position = { 126, y }, Size = { 80, 20 } }
+    layout["PollNow"] = { PrettyName = "Setup~Poll Now", Style = "Button", ButtonStyle = "Trigger",
+      Legend = "Poll Now", Position = { 214, y }, Size = { 80, 20 } }
+    y = y + 24
+    label("Online", 8, y, 110)
+    indicator("Online", "Connection~Online", "Led", 126, y, 16)
+    y = y + 24
+    label("Last Update", 8, y, 110)
+    indicator("LastUpdate", "Connection~Last Update", "Text", 126, y, 200)
+    y = y + 24
+    label("Status", 8, y + 6, 110)
+    layout["Status"] = { PrettyName = "Connection~Status", Style = "Text",
+      Position = { 126, y }, Size = { 220, 36 } }
+
+    local function section(title, prefix, fields, top)
+      group(title, top, 28 + #fields * 24)
+      for i, f in ipairs(fields) do
+        local rowY = top + 24 + (i - 1) * 24
+        label(f[2], 8, rowY, 110)
+        indicator(f[1], prefix .. "~" .. f[2], f[3], 126, rowY, 220)
+      end
+      return top + 28 + #fields * 24 + 8
+    end
+
+    local top = 226
+    top = section("Counts", "Counts", CountFields, top)
+
+    group("Traffic Flow", top, 124)
+    label("Cars per Minute", 8, top + 24, 110)
+    layout["CarsPerMinute"] = { PrettyName = "Flow~Cars per Minute", Style = "Text", IsReadOnly = true,
+      Position = { 126, top + 24 }, Size = { 80, 20 } }
+    label("Cars in Window", 8, top + 48, 110)
+    layout["WindowCars"] = { PrettyName = "Flow~Cars in Window", Style = "Text", IsReadOnly = true,
+      Position = { 126, top + 48 }, Size = { 80, 20 } }
+    label("Flow Ready", 8, top + 72, 110)
+    indicator("FlowReady", "Flow~Flow Ready", "Led", 126, top + 72, 16)
+    label("Flow Window (s)", 8, top + 96, 110)
+    layout["FlowWindow"] = { PrettyName = "Setup~Flow Window", Style = "Text",
+      Position = { 126, top + 96 }, Size = { 80, 20 } }
+    top = top + 132
+
+    top = section("Sensor", "Sensor", SensorFields, top)
+    section("Schedule and Mode", "Schedule", ScheduleFields, top)
+
+  elseif page == "Hourly" then
+    group("Cars per Hour (today)", 0, 316)
+    for hour = 0, 23 do
+      local x = 8 + math.floor(hour / 12) * 176
+      local y = 24 + (hour % 12) * 24
+      local text = string.format("%02d:00", hour)
+      label(text, x, y, 60)
+      indicator("HourCount " .. (hour + 1), "Hourly~" .. text, "Text", x + 68, y, 80)
+    end
+  end
+
+  return layout, graphics
+end
+
+-------------------------------------------------------------------------------
+-- Runtime
+-------------------------------------------------------------------------------
+if Controls then
+  local json = require("rapidjson")
+
+  local DEFAULT_PORT = "8080"
+  local DEFAULT_POLL = 5
+  local DEFAULT_FLOW_WINDOW = 60
+  local HTTP_TIMEOUT = 10
+
+  local STATUS_OK, STATUS_FAULT, STATUS_NOT_PRESENT, STATUS_INIT = 0, 2, 3, 5
+
+  local pollTimer = Timer.New()
+  local generation = 0 -- bumps on settings change so stale replies are ignored
+  local pending = 0    -- requests outstanding in the current poll
+  local pollErrors = {}
+  local flowSamples = {} -- { t, count, testMode }, oldest first
+
+  local function trim(s)
+    return (tostring(s or ""):gsub("^%s+", ""):gsub("%s+$", ""))
+  end
+
+  local function setStatus(value, text)
+    Controls.Status.Value = value
+    Controls.Status.String = text or ""
+  end
+
+  local function setText(ctl, v)
+    if type(v) == "number" then
+      ctl.String = string.format("%.0f", v)
+    elseif type(v) == "string" then
+      ctl.String = v
+    else
+      ctl.String = "--" -- missing or JSON null
+    end
+  end
+
+  local function setLed(ctl, v)
+    ctl.Boolean = (v == true)
+  end
+
+  local function clearFlow()
+    Controls.CarsPerMinute.Value = 0
+    Controls.WindowCars.Value = 0
+    Controls.FlowReady.Boolean = false
+  end
+
+  -- Cars per minute from how far a running count moved over the flow window
+  local function updateFlow(count, testMode)
+    local now = os.time()
+    local window = Controls.FlowWindow.Value
+    local maxGap = 2 * Controls.PollRate.Value + HTTP_TIMEOUT
+
+    -- Start over if the history can't be compared with this reading: counter
+    -- reset or switched, clock stepped back, or too long without data
+    local last = flowSamples[#flowSamples]
+    if last and (testMode ~= last.testMode or count < last.count
+        or now < last.t or now - last.t > maxGap) then
+      flowSamples = {}
+    end
+    table.insert(flowSamples, { t = now, count = count, testMode = testMode })
+
+    -- Measure from the newest sample that is at least one window old
+    while #flowSamples > 1 and now - flowSamples[2].t >= window do
+      table.remove(flowSamples, 1)
+    end
+
+    local base = flowSamples[1]
+    if now - base.t >= window then
+      local rate = (count - base.count) * 60 / (now - base.t)
+      Controls.CarsPerMinute.Value = math.floor(rate * 10 + 0.5) / 10
+      Controls.WindowCars.Value = count - base.count
+      Controls.FlowReady.Boolean = true
+    else
+      clearFlow()
+    end
+  end
+
+  local function setOffline()
+    clearFlow()
+    Controls.Online.Boolean = false
+    Controls.CarPresent.Boolean = false -- never leave a stale trigger high
+  end
+
+  -- Each handler returns true if the data had the expected shape
+  local function onStatus(d)
+    if d.car_present == nil then return false end
+    setText(Controls.Distance, d.last_distance_mm)
+    setText(Controls.Strength, d.last_strength)
+    setLed(Controls.CarPresent, d.car_present)
+    setLed(Controls.ScheduleValid, d.schedule_valid)
+    setLed(Controls.ScheduleActive, d.schedule_active)
+    setText(Controls.ScheduleStatus, d.schedule_last_status)
+    setText(Controls.ScheduleLastFetch, d.schedule_last_fetch_utc)
+    setLed(Controls.TestMode, d.test_mode)
+    setLed(Controls.ManualOverride, d.manual_override)
+    return true
+  end
+
+  local function onStats(d)
+    if d.current_count == nil then return false end
+    setText(Controls.Today, d.current_count)
+    setText(Controls.Yesterday, d.yesterday_count)
+    setText(Controls.Week, d.week_count)
+    setText(Controls.Total, d.total_all_time)
+
+    -- All Time keeps climbing past midnight; test mode only moves Today
+    local testMode = (d.test_mode == true)
+    local count
+    if testMode then count = d.current_count else count = d.total_all_time end
+    if type(count) ~= "number" then return false end
+    updateFlow(count, testMode)
+    return true
+  end
+
+  local function onHourly(d)
+    if type(d.hours) ~= "table" or type(d.counts) ~= "table" then return false end
+    local byHour = {}
+    for i, h in ipairs(d.hours) do
+      local n = tonumber(h)
+      if n then byHour[math.floor(n)] = d.counts[i] end
+    end
+    -- The API only lists hours that have cars; everything else is zero
+    for hour = 0, 23 do
+      setText(Controls.HourCount[hour + 1], byHour[hour] or 0)
+    end
+    return true
+  end
+
+  local Endpoints = {
+    { path = "/api/status",       handler = onStatus },
+    { path = "/api/stats",        handler = onStats },
+    { path = "/api/stats/hourly", handler = onHourly },
+  }
+
+  local function finishPoll()
+    if #pollErrors == 0 then
+      Controls.Online.Boolean = true
+      Controls.LastUpdate.String = os.date("%Y-%m-%d %H:%M:%S")
+      setStatus(STATUS_OK, "OK")
+    else
+      setOffline()
+      setStatus(STATUS_FAULT, pollErrors[1])
+    end
+  end
+
+  local function poll()
+    if not Controls.Enable.Boolean or pending > 0 then return end
+
+    local host = trim(Controls.IPAddress.String)
+    if host == "" then
+      setOffline()
+      setStatus(STATUS_NOT_PRESENT, "Enter the counter's IP address")
+      return
+    end
+
+    local base = "http://" .. host .. ":" .. trim(Controls.Port.String)
+    local thisGeneration = generation
+    pollErrors = {}
+    pending = #Endpoints
+
+    for _, ep in ipairs(Endpoints) do
+      HttpClient.Download {
+        Url = base .. ep.path,
+        Headers = { ["Accept"] = "application/json" },
+        Timeout = HTTP_TIMEOUT,
+        EventHandler = function(_, code, data, err)
+          if thisGeneration ~= generation then return end
+
+          if code ~= 200 then
+            local reason = (err and err ~= "") and err or ("HTTP " .. tostring(code))
+            table.insert(pollErrors, ep.path .. ": " .. reason)
+          else
+            local ok, handled = pcall(function()
+              local decoded = json.decode(data)
+              return type(decoded) == "table" and ep.handler(decoded)
+            end)
+            if not ok or not handled then
+              table.insert(pollErrors, ep.path .. ": unexpected response")
+            end
+          end
+
+          pending = pending - 1
+          if pending == 0 then finishPoll() end
+        end
+      }
+    end
+  end
+
+  local function applyDefaults()
+    if trim(Controls.Port.String) == "" then
+      Controls.Port.String = DEFAULT_PORT
+    end
+    if Controls.PollRate.Value < 1 then
+      Controls.PollRate.Value = DEFAULT_POLL
+    end
+    if Controls.FlowWindow.Value < 1 then
+      Controls.FlowWindow.Value = DEFAULT_FLOW_WINDOW
+    end
+  end
+
+  -- Apply settings: abandon any poll in flight, then start or stop polling
+  local function restart()
+    pollTimer:Stop()
+    generation = generation + 1
+    pending = 0
+    flowSamples = {}
+    applyDefaults()
+
+    if not Controls.Enable.Boolean then
+      setOffline()
+      setStatus(STATUS_NOT_PRESENT, "Polling disabled")
+      return
+    end
+
+    setStatus(STATUS_INIT, "Connecting...")
+    setOffline()
+    pollTimer:Start(Controls.PollRate.Value)
+    poll()
+  end
+
+  pollTimer.EventHandler = poll
+
+  Controls.Enable.EventHandler = restart
+  Controls.IPAddress.EventHandler = restart
+  Controls.Port.EventHandler = restart
+  Controls.PollNow.EventHandler = poll
+  Controls.FlowWindow.EventHandler = function()
+    applyDefaults()
+    clearFlow() -- recalculated on the next poll
+  end
+  Controls.PollRate.EventHandler = function()
+    applyDefaults()
+    if Controls.Enable.Boolean then
+      pollTimer:Stop()
+      pollTimer:Start(Controls.PollRate.Value)
+    end
+  end
+
+  restart()
+end

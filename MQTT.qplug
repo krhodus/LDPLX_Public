@@ -1,0 +1,899 @@
+-- MQTT Client plugin for Q-SYS
+-- Implements MQTT 3.1.1 (protocol level 4) over a plain TCP socket.
+-- Features: username/password auth, Last Will & Testament, persistent or clean
+-- sessions, keep-alive with dead-broker detection, automatic reconnect with
+-- backoff, QoS 0/1/2 in both directions with retry, MQTT wildcard (+ and #)
+-- topic filters, configurable numbers of subscribe and publish slots.
+
+PluginInfo = {
+  Name = "MQTT~MQTT Client",
+  Version = "1.0.0",
+  BuildVersion = "1.0.0.0",
+  Id = "6f1c2a8e-4b7d-4e9a-9c3f-2d8b5e7a1f04",
+  Author = "Kevin",
+  Description = "MQTT 3.1.1 client: subscribe and publish over TCP with QoS 0/1/2, LWT, auth and auto-reconnect",
+  ShowDebug = true,
+}
+
+PageNames = { "Connection", "Subscriptions", "Publish", "Log" }
+
+function GetColor(props)
+  return { 102, 0, 153 }
+end
+
+function GetPrettyName(props)
+  return "MQTT Client v" .. PluginInfo.Version
+end
+
+function GetPages(props)
+  local pages = {}
+  for ix, name in ipairs(PageNames) do
+    table.insert(pages, { name = PageNames[ix] })
+  end
+  return pages
+end
+
+function GetProperties()
+  return {
+    { Name = "Subscription Slots", Type = "integer", Min = 1, Max = 64, Value = 8 },
+    { Name = "Publish Slots", Type = "integer", Min = 1, Max = 64, Value = 8 },
+    { Name = "Debug Print", Type = "enum", Choices = { "None", "Tx/Rx", "Verbose" }, Value = "None" },
+  }
+end
+
+function RectifyProperties(props)
+  return props
+end
+
+function GetPins(props)
+  return {}
+end
+
+function GetControls(props)
+  local ctrls = {
+    -- Connection
+    { Name = "BrokerHost", ControlType = "Text", UserPin = true, PinStyle = "Both" },
+    { Name = "BrokerPort", ControlType = "Knob", ControlUnit = "Integer", Min = 1, Max = 65535, DefaultValue = 1883, UserPin = true, PinStyle = "Both" },
+    { Name = "ClientId", ControlType = "Text", UserPin = true, PinStyle = "Both" },
+    { Name = "Username", ControlType = "Text", UserPin = true, PinStyle = "Both" },
+    { Name = "Password", ControlType = "Text", UserPin = true, PinStyle = "Input" },
+    { Name = "KeepAlive", ControlType = "Knob", ControlUnit = "Integer", Min = 0, Max = 1200, DefaultValue = 60, UserPin = true, PinStyle = "Both" },
+    { Name = "PersistentSession", ControlType = "Button", ButtonType = "Toggle", UserPin = true, PinStyle = "Both" },
+    { Name = "WillTopic", ControlType = "Text", UserPin = true, PinStyle = "Both" },
+    { Name = "WillPayload", ControlType = "Text", UserPin = true, PinStyle = "Both" },
+    { Name = "WillQoS", ControlType = "Text", UserPin = true, PinStyle = "Both" },
+    { Name = "WillRetain", ControlType = "Button", ButtonType = "Toggle", UserPin = true, PinStyle = "Both" },
+    { Name = "Connect", ControlType = "Button", ButtonType = "Toggle", UserPin = true, PinStyle = "Both" },
+    { Name = "Connected", ControlType = "Indicator", IndicatorType = "Led", UserPin = true, PinStyle = "Output" },
+    { Name = "Status", ControlType = "Indicator", IndicatorType = "Status", UserPin = true, PinStyle = "Output" },
+    -- Log
+    { Name = "Log", ControlType = "Text", UserPin = false, PinStyle = "None" },
+    { Name = "ClearLog", ControlType = "Button", ButtonType = "Trigger", UserPin = true, PinStyle = "Input" },
+  }
+
+  for i = 1, props["Subscription Slots"].Value do
+    table.insert(ctrls, { Name = "SubTopic_" .. i, ControlType = "Text", UserPin = true, PinStyle = "Both" })
+    table.insert(ctrls, { Name = "SubQoS_" .. i, ControlType = "Text", UserPin = true, PinStyle = "Both" })
+    table.insert(ctrls, { Name = "SubActive_" .. i, ControlType = "Indicator", IndicatorType = "Led", UserPin = true, PinStyle = "Output" })
+    table.insert(ctrls, { Name = "SubLastTopic_" .. i, ControlType = "Text", UserPin = true, PinStyle = "Output" })
+    table.insert(ctrls, { Name = "SubPayload_" .. i, ControlType = "Text", UserPin = true, PinStyle = "Output" })
+    table.insert(ctrls, { Name = "SubRx_" .. i, ControlType = "Button", ButtonType = "Trigger", UserPin = true, PinStyle = "Output" })
+  end
+
+  for i = 1, props["Publish Slots"].Value do
+    table.insert(ctrls, { Name = "PubTopic_" .. i, ControlType = "Text", UserPin = true, PinStyle = "Both" })
+    table.insert(ctrls, { Name = "PubPayload_" .. i, ControlType = "Text", UserPin = true, PinStyle = "Both" })
+    table.insert(ctrls, { Name = "PubQoS_" .. i, ControlType = "Text", UserPin = true, PinStyle = "Both" })
+    table.insert(ctrls, { Name = "PubRetain_" .. i, ControlType = "Button", ButtonType = "Toggle", UserPin = true, PinStyle = "Both" })
+    table.insert(ctrls, { Name = "PubAuto_" .. i, ControlType = "Button", ButtonType = "Toggle", UserPin = true, PinStyle = "Both" })
+    table.insert(ctrls, { Name = "PubSend_" .. i, ControlType = "Button", ButtonType = "Trigger", UserPin = true, PinStyle = "Input" })
+  end
+
+  return ctrls
+end
+
+function GetControlLayout(props)
+  local layout, graphics = {}, {}
+  local page = PageNames[props["page_index"].Value]
+
+  local function label(text, x, y, w, h, align, size)
+    table.insert(graphics, {
+      Type = "Text", Text = text, Position = { x, y }, Size = { w, h or 16 },
+      FontSize = size or 10, HTextAlign = align or "Right",
+    })
+  end
+
+  local function group(text, x, y, w, h)
+    table.insert(graphics, {
+      Type = "GroupBox", Text = text, Fill = { 236, 236, 240 }, StrokeWidth = 1,
+      CornerRadius = 6, HTextAlign = "Left", Position = { x, y }, Size = { w, h },
+    })
+  end
+
+  local function ctl(name, pretty, style, x, y, w, h, extra)
+    local entry = { PrettyName = pretty, Style = style, Position = { x, y }, Size = { w, h or 16 } }
+    if extra then
+      for k, v in pairs(extra) do entry[k] = v end
+    end
+    layout[name] = entry
+  end
+
+  label("MQTT Client  v" .. PluginInfo.Version, 5, 2, 400, 20, "Left", 14)
+
+  if page == "Connection" then
+    group("Broker", 5, 25, 285, 175)
+    local rows = {
+      { "BrokerHost", "Host / IP", "Text" },
+      { "BrokerPort", "Port", "Text" },
+      { "ClientId", "Client ID", "Text" },
+      { "Username", "Username", "Text" },
+      { "Password", "Password", "Text" },
+      { "KeepAlive", "Keep Alive (s)", "Text" },
+      { "PersistentSession", "Persistent Session", "Button" },
+    }
+    for r, row in ipairs(rows) do
+      local y = 45 + (r - 1) * 20
+      label(row[2], 10, y, 105, 16)
+      if row[3] == "Button" then
+        ctl(row[1], "Broker~" .. row[2], "Button", 120, y, 36, 16, { ButtonStyle = "Toggle" })
+      else
+        ctl(row[1], "Broker~" .. row[2], "Text", 120, y, 160, 16)
+      end
+    end
+
+    group("Last Will & Testament", 5, 205, 285, 105)
+    label("Topic", 10, 225, 105, 16)
+    ctl("WillTopic", "Will~Topic", "Text", 120, 225, 160, 16)
+    label("Payload", 10, 245, 105, 16)
+    ctl("WillPayload", "Will~Payload", "Text", 120, 245, 160, 16)
+    label("QoS", 10, 265, 105, 16)
+    ctl("WillQoS", "Will~QoS", "ComboBox", 120, 265, 50, 16)
+    label("Retain", 10, 285, 105, 16)
+    ctl("WillRetain", "Will~Retain", "Button", 120, 285, 36, 16, { ButtonStyle = "Toggle" })
+
+    group("Control", 295, 25, 230, 120)
+    ctl("Connect", "Connect", "Button", 305, 45, 90, 30, { ButtonStyle = "Toggle", Legend = "Connect", Color = { 0, 160, 80 } })
+    label("Connected", 405, 52, 70, 16, "Right")
+    ctl("Connected", "Connected", "Led", 480, 52, 16, 16, { Color = { 0, 220, 0 } })
+    ctl("Status", "Status", "Text", 305, 85, 210, 50)
+
+  elseif page == "Subscriptions" then
+    local n = props["Subscription Slots"].Value
+    local y0 = 45
+    label("#", 5, 25, 20, 16, "Center")
+    label("Topic Filter", 28, 25, 180, 16, "Center")
+    label("QoS", 212, 25, 40, 16, "Center")
+    label("Sub", 254, 25, 20, 16, "Center")
+    label("Last Topic", 278, 25, 170, 16, "Center")
+    label("Last Payload", 452, 25, 240, 16, "Center")
+    label("Rx", 696, 25, 30, 16, "Center")
+    for i = 1, n do
+      local y = y0 + (i - 1) * 20
+      label(tostring(i), 5, y, 20, 16, "Center")
+      ctl("SubTopic_" .. i, "Subscribe~" .. i .. "~Topic Filter", "Text", 28, y, 180, 16)
+      ctl("SubQoS_" .. i, "Subscribe~" .. i .. "~QoS", "ComboBox", 212, y, 40, 16)
+      ctl("SubActive_" .. i, "Subscribe~" .. i .. "~Subscribed", "Led", 256, y, 16, 16, { Color = { 0, 220, 0 } })
+      ctl("SubLastTopic_" .. i, "Subscribe~" .. i .. "~Last Topic", "Text", 278, y, 170, 16)
+      ctl("SubPayload_" .. i, "Subscribe~" .. i .. "~Payload", "Text", 452, y, 240, 16)
+      ctl("SubRx_" .. i, "Subscribe~" .. i .. "~Message Received", "Button", 696, y, 30, 16, { ButtonStyle = "Trigger" })
+    end
+
+  elseif page == "Publish" then
+    local n = props["Publish Slots"].Value
+    local y0 = 45
+    label("#", 5, 25, 20, 16, "Center")
+    label("Topic", 28, 25, 180, 16, "Center")
+    label("Payload", 212, 25, 240, 16, "Center")
+    label("QoS", 456, 25, 40, 16, "Center")
+    label("Retain", 500, 25, 40, 16, "Center")
+    label("Auto", 544, 25, 40, 16, "Center")
+    label("Send", 588, 25, 44, 16, "Center")
+    for i = 1, n do
+      local y = y0 + (i - 1) * 20
+      label(tostring(i), 5, y, 20, 16, "Center")
+      ctl("PubTopic_" .. i, "Publish~" .. i .. "~Topic", "Text", 28, y, 180, 16)
+      ctl("PubPayload_" .. i, "Publish~" .. i .. "~Payload", "Text", 212, y, 240, 16)
+      ctl("PubQoS_" .. i, "Publish~" .. i .. "~QoS", "ComboBox", 456, y, 40, 16)
+      ctl("PubRetain_" .. i, "Publish~" .. i .. "~Retain", "Button", 502, y, 36, 16, { ButtonStyle = "Toggle" })
+      ctl("PubAuto_" .. i, "Publish~" .. i .. "~Publish On Change", "Button", 546, y, 36, 16, { ButtonStyle = "Toggle" })
+      ctl("PubSend_" .. i, "Publish~" .. i .. "~Publish", "Button", 588, y, 44, 16, { ButtonStyle = "Trigger", Legend = "Send" })
+    end
+
+  elseif page == "Log" then
+    ctl("Log", "Log", "ListBox", 5, 25, 720, 400)
+    ctl("ClearLog", "Clear Log", "Button", 5, 430, 80, 20, { ButtonStyle = "Trigger", Legend = "Clear" })
+  end
+
+  return layout, graphics
+end
+
+--------------------------------------------------------------------------------
+-- Runtime
+--------------------------------------------------------------------------------
+if Controls then
+
+  -- Configuration ------------------------------------------------------------
+  SUB_COUNT = Properties["Subscription Slots"].Value
+  PUB_COUNT = Properties["Publish Slots"].Value
+  DEBUG_MODE = Properties["Debug Print"].Value
+  QOS_CHOICES = { "0", "1", "2" }
+  CONNECT_TIMEOUT = 10   -- seconds to wait for TCP connect + CONNACK
+  RETRY_INTERVAL = 10    -- seconds before resending an unacknowledged QoS 1/2 packet
+  RECONNECT_MIN = 2
+  RECONNECT_MAX = 60
+  LOG_MAX = 200
+
+  CONNACK_REASONS = {
+    [1] = "unacceptable protocol version",
+    [2] = "client identifier rejected",
+    [3] = "server unavailable",
+    [4] = "bad username or password",
+    [5] = "not authorized",
+  }
+
+  STATUS_OK = 0
+  STATUS_COMPROMISED = 1
+  STATUS_FAULT = 2
+  STATUS_NOT_PRESENT = 3
+  STATUS_INITIALIZING = 5
+
+  -- Session state ------------------------------------------------------------
+  Sock = nil
+  State = "Idle"            -- Idle | Connecting | AwaitConnack | Connected | Waiting
+  RxBuffer = ""
+  NextPacketId = 0
+  Inflight = {}             -- [pid] = { topic, payload, qos, retain, stage, sent }
+  InboundQoS2 = {}          -- [pid] = true  (received QoS 2 PUBLISH awaiting PUBREL)
+  PendingSubs = {}          -- [pid] = { slot = i, filter = f }
+  PendingUnsubs = {}        -- [pid] = filter
+  SubActive = {}            -- [slot] = filter acknowledged by broker
+  LastTx = 0
+  LastRx = 0
+  PingOutstanding = false
+  PingSentAt = 0
+  ActiveKeepAlive = 60
+  ConnectStartedAt = 0
+  ReconnectDelay = RECONNECT_MIN
+  ReconnectAt = 0
+  LogLines = {}
+
+  -- Utilities ----------------------------------------------------------------
+  function Trim(s)
+    return (s:gsub("^%s+", ""):gsub("%s+$", ""))
+  end
+
+  function Hex(s)
+    return (s:gsub(".", function(c) return string.format("%02X ", c:byte()) end))
+  end
+
+  function Log(msg)
+    local line = os.date("%H:%M:%S") .. "  " .. msg
+    table.insert(LogLines, 1, line)
+    while #LogLines > LOG_MAX do table.remove(LogLines) end
+    Controls.Log.Choices = LogLines
+    if DEBUG_MODE ~= "None" then print(line) end
+  end
+
+  function Debug(msg)
+    if DEBUG_MODE ~= "None" then print(msg) end
+  end
+
+  function SetStatus(code, text)
+    Controls.Status.Value = code
+    Controls.Status.String = text
+  end
+
+  function QosOf(ctrl)
+    local q = tonumber(ctrl.String) or 0
+    q = math.floor(q)
+    if q < 0 then q = 0 elseif q > 2 then q = 2 end
+    return q
+  end
+
+  function SplitTopic(s)
+    local parts, start = {}, 1
+    while true do
+      local slash = s:find("/", start, true)
+      if not slash then
+        table.insert(parts, s:sub(start))
+        return parts
+      end
+      table.insert(parts, s:sub(start, slash - 1))
+      start = slash + 1
+    end
+  end
+
+  function ValidFilter(filter)
+    if filter == "" then return false end
+    local levels = SplitTopic(filter)
+    for i, lvl in ipairs(levels) do
+      if lvl:find("#", 1, true) and (lvl ~= "#" or i ~= #levels) then return false end
+      if lvl:find("+", 1, true) and lvl ~= "+" then return false end
+    end
+    return true
+  end
+
+  function ValidTopic(topic)
+    return topic ~= "" and not topic:find("[#+]")
+  end
+
+  function TopicMatches(filter, topic)
+    if filter == topic then return true end
+    -- Wildcards at the first level never match $-prefixed system topics
+    if topic:sub(1, 1) == "$" and (filter:sub(1, 1) == "+" or filter:sub(1, 1) == "#") then
+      return false
+    end
+    local f, t = SplitTopic(filter), SplitTopic(topic)
+    for i = 1, #f do
+      if f[i] == "#" then return true end
+      if t[i] == nil then return false end
+      if f[i] ~= "+" and f[i] ~= t[i] then return false end
+    end
+    return #f == #t
+  end
+
+  function GenerateClientId()
+    local id = "QSYS-"
+    for _ = 1, 8 do id = id .. string.format("%X", math.random(0, 15)) end
+    return id
+  end
+
+  -- Packet encoding ----------------------------------------------------------
+  function U16(n)
+    return string.char((n >> 8) & 0xFF, n & 0xFF)
+  end
+
+  function ReadU16(s, pos)
+    local a, b = s:byte(pos, pos + 1)
+    if a == nil or b == nil then error("packet truncated") end
+    return (a << 8) | b
+  end
+
+  function MqttString(s)
+    return U16(#s) .. s
+  end
+
+  function EncodeRemLen(n)
+    local out = {}
+    repeat
+      local b = n % 128
+      n = n // 128
+      if n > 0 then b = b | 0x80 end
+      out[#out + 1] = string.char(b)
+    until n == 0
+    return table.concat(out)
+  end
+
+  -- Returns remainingLength, indexOfBody; nil if incomplete; -1 if malformed
+  function DecodeRemLen(buf, pos)
+    local mult, value = 1, 0
+    for i = 0, 3 do
+      local b = buf:byte(pos + i)
+      if b == nil then return nil end
+      value = value + (b & 0x7F) * mult
+      if (b & 0x80) == 0 then return value, pos + i + 1 end
+      mult = mult * 128
+    end
+    return -1
+  end
+
+  function BuildPacket(header, body)
+    return string.char(header) .. EncodeRemLen(#body) .. body
+  end
+
+  function NewPacketId()
+    for _ = 1, 65535 do
+      NextPacketId = (NextPacketId % 65535) + 1
+      if not Inflight[NextPacketId] and not PendingSubs[NextPacketId] and not PendingUnsubs[NextPacketId] then
+        return NextPacketId
+      end
+    end
+    return nil
+  end
+
+  function BuildConnect()
+    local clientId = Controls.ClientId.String
+    local user = Controls.Username.String
+    local pass = Controls.Password.String
+    local willTopic = Trim(Controls.WillTopic.String)
+    local flags = 0
+    if not Controls.PersistentSession.Boolean then flags = flags | 0x02 end
+    local payload = MqttString(clientId)
+    if willTopic ~= "" then
+      flags = flags | 0x04 | (QosOf(Controls.WillQoS) << 3)
+      if Controls.WillRetain.Boolean then flags = flags | 0x20 end
+      payload = payload .. MqttString(willTopic) .. MqttString(Controls.WillPayload.String)
+    end
+    if user ~= "" then
+      flags = flags | 0x80
+      payload = payload .. MqttString(user)
+      if pass ~= "" then
+        flags = flags | 0x40
+        payload = payload .. MqttString(pass)
+      end
+    end
+    local header = MqttString("MQTT") .. string.char(4, flags) .. U16(ActiveKeepAlive)
+    return BuildPacket(0x10, header .. payload)
+  end
+
+  function BuildPublish(entry, pid, dup)
+    local h = 0x30 | (entry.qos << 1)
+    if entry.retain then h = h | 0x01 end
+    if dup then h = h | 0x08 end
+    local body = MqttString(entry.topic)
+    if entry.qos > 0 then body = body .. U16(pid) end
+    return BuildPacket(h, body .. entry.payload)
+  end
+
+  -- Transport ----------------------------------------------------------------
+  function Send(packet, what)
+    if Sock == nil then return false end
+    Sock:Write(packet)
+    LastTx = os.time()
+    if DEBUG_MODE == "Verbose" then
+      Debug("TX " .. (what or "") .. ": " .. Hex(packet))
+    elseif DEBUG_MODE == "Tx/Rx" then
+      Debug("TX " .. (what or string.format("0x%02X", packet:byte(1))))
+    end
+    return true
+  end
+
+  function OnSocketEvent(s, evt, err)
+    if s ~= Sock then return end  -- event from a socket we've already abandoned
+    if evt == TcpSocket.Events.Connected then
+      State = "AwaitConnack"
+      ConnectStartedAt = os.time()
+      SetStatus(STATUS_INITIALIZING, "TCP connected, waiting for CONNACK")
+      Send(BuildConnect(), "CONNECT")
+    elseif evt == TcpSocket.Events.Data then
+      OnData()
+    elseif evt == TcpSocket.Events.Closed then
+      ConnectionLost("Connection closed by broker")
+    elseif evt == TcpSocket.Events.Error then
+      ConnectionLost("Socket error: " .. tostring(err))
+    elseif evt == TcpSocket.Events.Timeout then
+      ConnectionLost("Socket timeout")
+    end
+  end
+
+  function CloseSocket(graceful)
+    local old = Sock
+    Sock = nil
+    if old == nil then return end
+    old.EventHandler = function() end
+    if graceful then
+      old:Write(string.char(0xE0, 0x00))  -- DISCONNECT: broker discards the LWT
+      Timer.CallAfter(function() old:Disconnect() end, 0.25)
+    else
+      old:Disconnect()
+    end
+  end
+
+  function ClearSubscriptionState()
+    SubActive = {}
+    for i = 1, SUB_COUNT do Controls["SubActive_" .. i].Boolean = false end
+  end
+
+  function StartConnection()
+    CloseSocket(false)
+    local host = Trim(Controls.BrokerHost.String)
+    local port = math.floor(Controls.BrokerPort.Value)
+    if host == "" then
+      State = "Idle"
+      SetStatus(STATUS_FAULT, "No broker host configured")
+      return
+    end
+    if Trim(Controls.ClientId.String) == "" then
+      Controls.ClientId.String = GenerateClientId()
+    end
+    ActiveKeepAlive = math.floor(Controls.KeepAlive.Value)
+    RxBuffer = ""
+    PingOutstanding = false
+    PendingSubs = {}
+    PendingUnsubs = {}
+    if not Controls.PersistentSession.Boolean then
+      Inflight = {}
+      InboundQoS2 = {}
+    end
+    ClearSubscriptionState()
+
+    State = "Connecting"
+    ConnectStartedAt = os.time()
+    SetStatus(STATUS_INITIALIZING, "Connecting to " .. host .. ":" .. port)
+    Log("Connecting to " .. host .. ":" .. port .. " as " .. Controls.ClientId.String)
+
+    Sock = TcpSocket.New()
+    Sock.ReadTimeout = 0
+    Sock.WriteTimeout = 0
+    Sock.ReconnectTimeout = 0   -- reconnects are managed here so CONNECT is re-sent
+    Sock.EventHandler = OnSocketEvent
+    Sock:Connect(host, port)
+  end
+
+  function ConnectionLost(reason)
+    if State == "Idle" then return end
+    CloseSocket(false)
+    Controls.Connected.Boolean = false
+    ClearSubscriptionState()
+    Log(reason)
+    if Controls.Connect.Boolean then
+      State = "Waiting"
+      ReconnectAt = os.time() + ReconnectDelay
+      SetStatus(STATUS_FAULT, reason .. " - retry in " .. ReconnectDelay .. "s")
+      ReconnectDelay = math.min(ReconnectDelay * 2, RECONNECT_MAX)
+    else
+      State = "Idle"
+      SetStatus(STATUS_FAULT, reason)
+    end
+  end
+
+  function Disconnect()
+    local wasConnected = (State == "Connected")
+    CloseSocket(wasConnected)
+    State = "Idle"
+    Controls.Connected.Boolean = false
+    ClearSubscriptionState()
+    SetStatus(STATUS_NOT_PRESENT, "Disconnected")
+    if wasConnected then Log("Disconnected") end
+  end
+
+  -- Inbound packet handling --------------------------------------------------
+  function OnData()
+    local data = Sock:Read(Sock.BufferLength)
+    if data == nil or data == "" then return end
+    RxBuffer = RxBuffer .. data
+    LastRx = os.time()
+    while #RxBuffer >= 2 do
+      local remLen, bodyStart = DecodeRemLen(RxBuffer, 2)
+      if remLen == nil then break end
+      if remLen < 0 then
+        ConnectionLost("Protocol error: malformed remaining length")
+        return
+      end
+      local total = bodyStart - 1 + remLen
+      if #RxBuffer < total then break end
+      local header = RxBuffer:byte(1)
+      local body = RxBuffer:sub(bodyStart, total)
+      RxBuffer = RxBuffer:sub(total + 1)
+      local ok, err = pcall(HandlePacket, header, body)
+      if not ok then
+        ConnectionLost("Protocol error: " .. tostring(err))
+        return
+      end
+      if Sock == nil then return end  -- handler tore down the connection
+    end
+  end
+
+  function HandlePacket(header, body)
+    local ptype = header >> 4
+    if DEBUG_MODE == "Verbose" then
+      Debug("RX type " .. ptype .. ": " .. Hex(string.char(header) .. body))
+    elseif DEBUG_MODE == "Tx/Rx" then
+      Debug("RX type " .. ptype .. " (" .. #body .. " bytes)")
+    end
+
+    if ptype == 2 then
+      OnConnack(body)
+    elseif State ~= "Connected" then
+      error("packet type " .. ptype .. " before CONNACK")
+    elseif ptype == 3 then
+      OnPublish(header & 0x0F, body)
+    elseif ptype == 4 then          -- PUBACK
+      Inflight[ReadU16(body, 1)] = nil
+    elseif ptype == 5 then          -- PUBREC
+      local pid = ReadU16(body, 1)
+      local e = Inflight[pid]
+      if e then
+        e.stage = "pubcomp"
+        e.sent = os.time()
+      end
+      Send(BuildPacket(0x62, U16(pid)), "PUBREL")
+    elseif ptype == 6 then          -- PUBREL
+      local pid = ReadU16(body, 1)
+      InboundQoS2[pid] = nil
+      Send(BuildPacket(0x70, U16(pid)), "PUBCOMP")
+    elseif ptype == 7 then          -- PUBCOMP
+      Inflight[ReadU16(body, 1)] = nil
+    elseif ptype == 9 then
+      OnSuback(body)
+    elseif ptype == 11 then         -- UNSUBACK
+      local pid = ReadU16(body, 1)
+      if PendingUnsubs[pid] then Log("Unsubscribed " .. PendingUnsubs[pid]) end
+      PendingUnsubs[pid] = nil
+    elseif ptype == 13 then         -- PINGRESP
+      PingOutstanding = false
+    else
+      Log("Ignoring unexpected packet type " .. ptype)
+    end
+  end
+
+  function OnConnack(body)
+    if State ~= "AwaitConnack" then error("unexpected CONNACK") end
+    local sessionPresent = (body:byte(1) & 0x01) == 1
+    local rc = body:byte(2)
+    if rc ~= 0 then
+      local reason = "Connection refused: " .. (CONNACK_REASONS[rc] or ("code " .. tostring(rc)))
+      if rc == 4 or rc == 5 then
+        -- Credentials problem: retrying won't help, so stop instead of hammering the broker
+        Controls.Connect.Boolean = false
+      end
+      ConnectionLost(reason)
+      return
+    end
+
+    State = "Connected"
+    ReconnectDelay = RECONNECT_MIN
+    PingOutstanding = false
+    LastRx = os.time()
+    Controls.Connected.Boolean = true
+    SetStatus(STATUS_OK, "Connected to " .. Trim(Controls.BrokerHost.String))
+    Log("Connected" .. (sessionPresent and " (session resumed)" or ""))
+
+    -- Resend anything left unacknowledged from a previous persistent session
+    for pid, e in pairs(Inflight) do
+      e.sent = os.time()
+      if e.stage == "pubcomp" then
+        Send(BuildPacket(0x62, U16(pid)), "PUBREL")
+      else
+        Send(BuildPublish(e, pid, true), "PUBLISH (resend)")
+      end
+    end
+
+    for i = 1, SUB_COUNT do SubscribeSlot(i) end
+  end
+
+  function OnPublish(flags, body)
+    local qos = (flags >> 1) & 0x03
+    local retain = (flags & 0x01) == 1
+    if qos == 3 then error("invalid QoS 3 in PUBLISH") end
+    local tlen = ReadU16(body, 1)
+    local topic = body:sub(3, 2 + tlen)
+    local pos = 3 + tlen
+    local pid
+    if qos > 0 then
+      pid = ReadU16(body, pos)
+      pos = pos + 2
+    end
+    local payload = body:sub(pos)
+
+    if qos == 0 then
+      Deliver(topic, payload, retain)
+    elseif qos == 1 then
+      Deliver(topic, payload, retain)
+      Send(BuildPacket(0x40, U16(pid)), "PUBACK")
+    else
+      -- QoS 2: deliver once, ignore duplicates until the broker releases the id
+      if not InboundQoS2[pid] then
+        InboundQoS2[pid] = true
+        Deliver(topic, payload, retain)
+      end
+      Send(BuildPacket(0x50, U16(pid)), "PUBREC")
+    end
+  end
+
+  function Deliver(topic, payload, retain)
+    local matched = false
+    for i = 1, SUB_COUNT do
+      local filter = Trim(Controls["SubTopic_" .. i].String)
+      if filter ~= "" and TopicMatches(filter, topic) then
+        matched = true
+        Controls["SubLastTopic_" .. i].String = topic
+        Controls["SubPayload_" .. i].String = payload
+        Controls["SubRx_" .. i]:Trigger()
+      end
+    end
+    if DEBUG_MODE ~= "None" then
+      Debug("RX " .. topic .. (retain and " [retained]" or "") .. " = " .. payload)
+    end
+    if not matched then Log("Unmatched message on " .. topic) end
+  end
+
+  function OnSuback(body)
+    local pid = ReadU16(body, 1)
+    local rc = body:byte(3)
+    local pending = PendingSubs[pid]
+    PendingSubs[pid] = nil
+    if not pending then return end
+    local i = pending.slot
+    -- Ignore if the slot was edited while the SUBSCRIBE was in flight
+    if Trim(Controls["SubTopic_" .. i].String) ~= pending.filter then return end
+    if rc == 0x80 then
+      SubActive[i] = nil
+      Controls["SubActive_" .. i].Boolean = false
+      Log("Subscribe REJECTED: " .. pending.filter)
+    else
+      SubActive[i] = pending.filter
+      Controls["SubActive_" .. i].Boolean = true
+      Log("Subscribed " .. pending.filter .. " (granted QoS " .. tostring(rc) .. ")")
+    end
+  end
+
+  -- Subscribe / publish operations ------------------------------------------
+  function FilterInUseElsewhere(filter, exceptSlot)
+    for i, f in pairs(SubActive) do
+      if i ~= exceptSlot and f == filter then return true end
+    end
+    return false
+  end
+
+  function SubscribeSlot(i)
+    local filter = Trim(Controls["SubTopic_" .. i].String)
+    if filter == "" or State ~= "Connected" then return end
+    if not ValidFilter(filter) then
+      Log("Invalid topic filter in slot " .. i .. ": " .. filter)
+      return
+    end
+    local pid = NewPacketId()
+    if not pid then return end
+    PendingSubs[pid] = { slot = i, filter = filter }
+    local body = U16(pid) .. MqttString(filter) .. string.char(QosOf(Controls["SubQoS_" .. i]))
+    Send(BuildPacket(0x82, body), "SUBSCRIBE " .. filter)
+  end
+
+  function UnsubscribeFilter(filter)
+    local pid = NewPacketId()
+    if not pid then return end
+    PendingUnsubs[pid] = filter
+    Send(BuildPacket(0xA2, U16(pid) .. MqttString(filter)), "UNSUBSCRIBE " .. filter)
+  end
+
+  function OnSubSlotChanged(i)
+    local old = SubActive[i]
+    SubActive[i] = nil
+    Controls["SubActive_" .. i].Boolean = false
+    if State ~= "Connected" then return end
+    local new = Trim(Controls["SubTopic_" .. i].String)
+    if old and old ~= new and not FilterInUseElsewhere(old, i) then
+      UnsubscribeFilter(old)
+    end
+    SubscribeSlot(i)  -- re-subscribing an existing filter just updates its QoS
+  end
+
+  function Publish(topic, payload, qos, retain)
+    topic = Trim(topic)
+    if not ValidTopic(topic) then
+      Log("Publish skipped: invalid topic '" .. topic .. "'")
+      return false
+    end
+    if State ~= "Connected" then
+      Log("Publish dropped (not connected): " .. topic)
+      return false
+    end
+    local entry = { topic = topic, payload = payload, qos = qos, retain = retain }
+    local pid
+    if qos > 0 then
+      pid = NewPacketId()
+      if not pid then
+        Log("Publish dropped: no free packet ids")
+        return false
+      end
+      entry.stage = (qos == 1) and "puback" or "pubrec"
+      entry.sent = os.time()
+      Inflight[pid] = entry
+    end
+    Send(BuildPublish(entry, pid, false), "PUBLISH " .. topic)
+    return true
+  end
+
+  function PublishSlot(i)
+    Publish(Controls["PubTopic_" .. i].String,
+            Controls["PubPayload_" .. i].String,
+            QosOf(Controls["PubQoS_" .. i]),
+            Controls["PubRetain_" .. i].Boolean)
+  end
+
+  -- Housekeeping timer -------------------------------------------------------
+  function OnTick()
+    local now = os.time()
+    if State == "Connecting" or State == "AwaitConnack" then
+      if now - ConnectStartedAt >= CONNECT_TIMEOUT then
+        ConnectionLost("Timed out connecting to broker")
+      end
+    elseif State == "Waiting" then
+      if Controls.Connect.Boolean and now >= ReconnectAt then StartConnection() end
+    elseif State == "Connected" then
+      local ka = ActiveKeepAlive
+      if ka > 0 then
+        if PingOutstanding then
+          if now - PingSentAt >= math.max(5, ka // 2) then
+            ConnectionLost("Keep-alive timeout (no PINGRESP)")
+            return
+          end
+        elseif now - LastTx >= ka * 0.75 or now - LastRx >= ka * 0.75 then
+          PingOutstanding = true
+          PingSentAt = now
+          Send(string.char(0xC0, 0x00), "PINGREQ")
+        end
+      end
+      for pid, e in pairs(Inflight) do
+        if now - e.sent >= RETRY_INTERVAL then
+          e.sent = now
+          if e.stage == "pubcomp" then
+            Send(BuildPacket(0x62, U16(pid)), "PUBREL (retry)")
+          else
+            Send(BuildPublish(e, pid, true), "PUBLISH (retry)")
+          end
+        end
+      end
+    end
+  end
+
+  -- Debounced restart when connection settings change while connected
+  RestartTimer = Timer.New()
+  RestartTimer.EventHandler = function(t)
+    t:Stop()
+    if Controls.Connect.Boolean then
+      Disconnect()
+      ReconnectDelay = RECONNECT_MIN
+      StartConnection()
+    end
+  end
+
+  function OnSettingChanged()
+    if Controls.Connect.Boolean then
+      RestartTimer:Stop()
+      RestartTimer:Start(1)
+    end
+  end
+
+  -- Wire up ------------------------------------------------------------------
+  function Initialize()
+    math.randomseed(os.time())
+
+    for _, name in ipairs({ "WillQoS" }) do
+      Controls[name].Choices = QOS_CHOICES
+      if Controls[name].String == "" then Controls[name].String = "0" end
+    end
+    for i = 1, SUB_COUNT do
+      Controls["SubQoS_" .. i].Choices = QOS_CHOICES
+      if Controls["SubQoS_" .. i].String == "" then Controls["SubQoS_" .. i].String = "0" end
+      Controls["SubTopic_" .. i].EventHandler = function() OnSubSlotChanged(i) end
+      Controls["SubQoS_" .. i].EventHandler = function() OnSubSlotChanged(i) end
+    end
+    for i = 1, PUB_COUNT do
+      Controls["PubQoS_" .. i].Choices = QOS_CHOICES
+      if Controls["PubQoS_" .. i].String == "" then Controls["PubQoS_" .. i].String = "0" end
+      Controls["PubSend_" .. i].EventHandler = function() PublishSlot(i) end
+      Controls["PubPayload_" .. i].EventHandler = function()
+        if Controls["PubAuto_" .. i].Boolean then PublishSlot(i) end
+      end
+    end
+
+    for _, name in ipairs({ "BrokerHost", "BrokerPort", "ClientId", "Username", "Password",
+                            "KeepAlive", "PersistentSession", "WillTopic", "WillPayload",
+                            "WillQoS", "WillRetain" }) do
+      Controls[name].EventHandler = OnSettingChanged
+    end
+
+    Controls.Connect.EventHandler = function(c)
+      RestartTimer:Stop()
+      if c.Boolean then
+        ReconnectDelay = RECONNECT_MIN
+        StartConnection()
+      else
+        Disconnect()
+      end
+    end
+
+    Controls.ClearLog.EventHandler = function()
+      LogLines = {}
+      Controls.Log.Choices = LogLines
+    end
+
+    Controls.Log.Choices = {}
+    Controls.Connected.Boolean = false
+    ClearSubscriptionState()
+
+    TickTimer = Timer.New()
+    TickTimer.EventHandler = OnTick
+    TickTimer:Start(1)
+
+    if Controls.Connect.Boolean then
+      StartConnection()
+    else
+      SetStatus(STATUS_NOT_PRESENT, "Disconnected")
+    end
+  end
+
+  Initialize()
+end

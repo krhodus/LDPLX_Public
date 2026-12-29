@@ -1,0 +1,970 @@
+-- Traffic Level Plugin for Q-SYS
+-- Reports the real-time traffic level at a latitude/longitude using
+-- Azure Maps (Traffic Flow Segment) or Google Maps (Routes API, traffic-aware).
+--
+-- Version History
+--   1.0.0  2026-11-24  Initial release. Dual provider (Azure Maps / Google Routes),
+--                      5-level classification, adjustable thresholds, polling,
+--                      monthly call / cost estimate.
+--   1.0.1  2026-11-24  Time-of-day polling schedule (configurable number of ranges,
+--                      per-range rate incl. "No Polling", default rate for uncovered
+--                      times). Level-change audit log to ListBox and/or CSV file on
+--                      the Core (media/). Cost estimate now integrates the schedule.
+--   1.0.2  2026-11-28  Polling no longer sets Status to "Requesting..." (was tripping
+--                      status-based alerting). Status is written only when its value
+--                      or text actually changes.
+--
+-- Notes
+--   * Azure Maps Traffic v1 (Flow Segment) is deprecated and retires 2028-03-31 with
+--     no direct speed/travel-time replacement. Google provider is the long-term path.
+--   * Google mode builds a short probe route from the point along a bearing; set the
+--     bearing to the direction of travel you care about.
+--   * Schedule times use the Core's local clock / time zone (Core Manager > Date & Time).
+--     Ranges may wrap midnight (e.g. 21:00 - 16:00). First enabled matching range wins.
+--   * API keys are stored in the design file in plain text. Restrict keys to the
+--     Traffic / Routes API and, where possible, to the Core's public IP.
+
+PluginInfo = {
+  Name = "Utility~Traffic Level",
+  Version = "1.0.2",
+  BuildVersion = "1.0.2.0",
+  Id = "d312d06d-dcdf-488a-8d2c-028a6d56095f",
+  Author = "Kevin",
+  Description = "Real-time traffic level at a lat/long via Azure Maps or Google Maps",
+}
+
+function GetColor(props)
+  return { 40, 90, 140 }
+end
+
+function GetPrettyName(props)
+  return "Traffic Level\nv" .. PluginInfo.Version
+end
+
+PageNames = { "Traffic", "Schedule", "Log", "Setup" }
+
+function GetPages(props)
+  local pages = {}
+  for _, name in ipairs(PageNames) do
+    table.insert(pages, { name = name })
+  end
+  return pages
+end
+
+function GetProperties()
+  return {
+    { Name = "Schedule Slots", Type = "integer", Min = 1, Max = 12, Value = 4 },
+    { Name = "Log Mode", Type = "enum", Choices = { "None", "ListBox", "File", "ListBox + File" }, Value = "ListBox + File" },
+    { Name = "Log Max Entries", Type = "integer", Min = 10, Max = 1000, Value = 200 },
+    { Name = "Debug Print", Type = "enum", Choices = { "None", "Basic", "Verbose" }, Value = "None" },
+  }
+end
+
+function RectifyProperties(props)
+  return props
+end
+
+RateChoices = { "No Polling", "1 min", "2 min", "3 min", "5 min", "10 min", "15 min", "20 min", "30 min", "60 min" }
+
+-- Name of a slot control in layouts: Q-SYS drops the index suffix when Count == 1
+function SlotLayoutName(base, i, count)
+  if count == 1 then return base end
+  return base .. " " .. i
+end
+
+function GetControls(props)
+  local slots = props["Schedule Slots"].Value
+  return {
+    -- Schedule
+    { Name = "SlotEnable", ControlType = "Button", ButtonType = "Toggle", Count = slots, UserPin = true, PinStyle = "Both" },
+    { Name = "SlotStart", ControlType = "Text", Count = slots, UserPin = true, PinStyle = "Both" },
+    { Name = "SlotEnd", ControlType = "Text", Count = slots, UserPin = true, PinStyle = "Both" },
+    { Name = "SlotRate", ControlType = "Text", Style = "ComboBox", Count = slots, UserPin = true, PinStyle = "Both" },
+    { Name = "SlotActive", ControlType = "Indicator", IndicatorType = "Led", Count = slots, UserPin = true, PinStyle = "Output" },
+    { Name = "DefaultRate", ControlType = "Text", Style = "ComboBox", Count = 1, UserPin = true, PinStyle = "Both" },
+    { Name = "ActiveSlot", ControlType = "Indicator", IndicatorType = "Text", Count = 1, UserPin = true, PinStyle = "Output" },
+    { Name = "CurrentRate", ControlType = "Indicator", IndicatorType = "Text", Count = 1, UserPin = true, PinStyle = "Output" },
+    { Name = "NextPoll", ControlType = "Indicator", IndicatorType = "Text", Count = 1, UserPin = true, PinStyle = "Output" },
+    { Name = "ScheduleStatus", ControlType = "Indicator", IndicatorType = "Text", Count = 1, UserPin = true, PinStyle = "Output" },
+
+    -- Log
+    { Name = "LogList", ControlType = "Text", Count = 1, UserPin = false },
+    { Name = "ClearLog", ControlType = "Button", ButtonType = "Trigger", Count = 1, UserPin = true, PinStyle = "Input" },
+    { Name = "LogFileName", ControlType = "Text", Count = 1, UserPin = true, PinStyle = "Both" },
+    { Name = "LogLast", ControlType = "Indicator", IndicatorType = "Text", Count = 1, UserPin = true, PinStyle = "Output" },
+    { Name = "LogStatus", ControlType = "Indicator", IndicatorType = "Text", Count = 1, UserPin = true, PinStyle = "Output" },
+
+    -- Setup
+    { Name = "Provider", ControlType = "Text", Style = "ComboBox", Count = 1, UserPin = true, PinStyle = "Both" },
+    { Name = "APIKey", ControlType = "Text", Count = 1, UserPin = false },
+    { Name = "Latitude", ControlType = "Text", Count = 1, UserPin = true, PinStyle = "Both" },
+    { Name = "Longitude", ControlType = "Text", Count = 1, UserPin = true, PinStyle = "Both" },
+    { Name = "Bearing", ControlType = "Knob", ControlUnit = "Integer", Min = 0, Max = 359, Count = 1, UserPin = true, PinStyle = "Both" },
+    { Name = "ProbeDistance", ControlType = "Knob", ControlUnit = "Integer", Min = 100, Max = 3000, Count = 1, UserPin = true, PinStyle = "Both" },
+    { Name = "Zoom", ControlType = "Knob", ControlUnit = "Integer", Min = 0, Max = 22, Count = 1, UserPin = true, PinStyle = "Both" },
+    { Name = "Units", ControlType = "Text", Style = "ComboBox", Count = 1, UserPin = true, PinStyle = "Both" },
+    { Name = "UseIntervals", ControlType = "Button", ButtonType = "Toggle", Count = 1, UserPin = true, PinStyle = "Both" },
+    { Name = "PollEnable", ControlType = "Button", ButtonType = "Toggle", Count = 1, UserPin = true, PinStyle = "Both" },
+    { Name = "Refresh", ControlType = "Button", ButtonType = "Trigger", Count = 1, UserPin = true, PinStyle = "Input" },
+    { Name = "FreeFlowMin", ControlType = "Knob", ControlUnit = "Percent", Min = 0, Max = 100, Count = 1, UserPin = true, PinStyle = "Both" },
+    { Name = "ModerateMin", ControlType = "Knob", ControlUnit = "Percent", Min = 0, Max = 100, Count = 1, UserPin = true, PinStyle = "Both" },
+    { Name = "HeavyMin", ControlType = "Knob", ControlUnit = "Percent", Min = 0, Max = 100, Count = 1, UserPin = true, PinStyle = "Both" },
+    { Name = "EstMonthlyCalls", ControlType = "Indicator", IndicatorType = "Text", Count = 1, UserPin = true, PinStyle = "Output" },
+    { Name = "EstMonthlyCost", ControlType = "Indicator", IndicatorType = "Text", Count = 1, UserPin = true, PinStyle = "Output" },
+
+    -- Results
+    { Name = "TrafficLevel", ControlType = "Knob", ControlUnit = "Integer", Min = 0, Max = 5, Count = 1, UserPin = true, PinStyle = "Output" },
+    { Name = "LevelText", ControlType = "Indicator", IndicatorType = "Text", Count = 1, UserPin = true, PinStyle = "Output" },
+    { Name = "LevelLED", ControlType = "Indicator", IndicatorType = "Led", Count = 5, UserPin = true, PinStyle = "Output" },
+    { Name = "CurrentSpeed", ControlType = "Indicator", IndicatorType = "Text", Count = 1, UserPin = true, PinStyle = "Output" },
+    { Name = "FreeFlowSpeed", ControlType = "Indicator", IndicatorType = "Text", Count = 1, UserPin = true, PinStyle = "Output" },
+    { Name = "SpeedRatio", ControlType = "Indicator", IndicatorType = "Text", Count = 1, UserPin = true, PinStyle = "Output" },
+    { Name = "CurrentTravelTime", ControlType = "Indicator", IndicatorType = "Text", Count = 1, UserPin = true, PinStyle = "Output" },
+    { Name = "FreeFlowTravelTime", ControlType = "Indicator", IndicatorType = "Text", Count = 1, UserPin = true, PinStyle = "Output" },
+    { Name = "Delay", ControlType = "Indicator", IndicatorType = "Text", Count = 1, UserPin = true, PinStyle = "Output" },
+    { Name = "Confidence", ControlType = "Indicator", IndicatorType = "Text", Count = 1, UserPin = true, PinStyle = "Output" },
+    { Name = "RoadClass", ControlType = "Indicator", IndicatorType = "Text", Count = 1, UserPin = true, PinStyle = "Output" },
+    { Name = "CongestedShare", ControlType = "Indicator", IndicatorType = "Text", Count = 1, UserPin = true, PinStyle = "Output" },
+    { Name = "RouteDistance", ControlType = "Indicator", IndicatorType = "Text", Count = 1, UserPin = true, PinStyle = "Output" },
+    { Name = "LastUpdate", ControlType = "Indicator", IndicatorType = "Text", Count = 1, UserPin = true, PinStyle = "Output" },
+    { Name = "Status", ControlType = "Indicator", IndicatorType = "Status", Count = 1, UserPin = true, PinStyle = "Output" },
+  }
+end
+
+function GetControlLayout(props)
+  local layout = {}
+  local graphics = {}
+  local page = PageNames[props["page_index"].Value]
+
+  local function label(text, x, y, w, h, align)
+    table.insert(graphics, {
+      Type = "Text", Text = text, Position = { x, y }, Size = { w, h or 16 },
+      FontSize = 11, HTextAlign = align or "Right",
+    })
+  end
+
+  local function box(text, x, y, w, h)
+    table.insert(graphics, {
+      Type = "GroupBox", Text = text, Fill = { 235, 240, 245 }, StrokeWidth = 1,
+      CornerRadius = 6, HTextAlign = "Left", Position = { x, y }, Size = { w, h },
+    })
+  end
+
+  if page == "Traffic" then
+    box("Traffic Level", 10, 10, 380, 150)
+    label("Level", 20, 36, 90)
+    layout["TrafficLevel"] = { PrettyName = "Results~Level Number", Style = "Text", Position = { 115, 36 }, Size = { 40, 16 }, FontSize = 11 }
+    layout["LevelText"] = { PrettyName = "Results~Level Text", Style = "Text", Position = { 160, 36 }, Size = { 220, 16 }, FontSize = 11 }
+
+    local ledNames = { "Free Flow", "Moderate", "Heavy", "Severe", "Closed" }
+    local ledColors = { { 0, 200, 0 }, { 230, 210, 0 }, { 255, 140, 0 }, { 220, 0, 0 }, { 120, 0, 160 } }
+    for i = 1, 5 do
+      local x = 20 + (i - 1) * 72
+      layout["LevelLED " .. i] = {
+        PrettyName = "Results~LED " .. ledNames[i], Style = "Led", Color = ledColors[i],
+        Position = { x + 22, 64 }, Size = { 24, 24 },
+      }
+      label(ledNames[i], x, 92, 68, 16, "Center")
+    end
+
+    label("Status", 20, 120, 90)
+    layout["Status"] = { PrettyName = "Status", Style = "Text", Position = { 115, 116 }, Size = { 265, 32 }, FontSize = 10 }
+
+    box("Measurements", 10, 170, 380, 250)
+    local rows = {
+      { "CurrentSpeed", "Current Speed" },
+      { "FreeFlowSpeed", "Free-Flow Speed" },
+      { "SpeedRatio", "Speed Ratio" },
+      { "CurrentTravelTime", "Travel Time" },
+      { "FreeFlowTravelTime", "Free-Flow Time" },
+      { "Delay", "Delay" },
+      { "Confidence", "Confidence" },
+      { "RoadClass", "Road Class" },
+      { "CongestedShare", "Congested Share" },
+      { "RouteDistance", "Probe Route" },
+      { "LastUpdate", "Last Update" },
+    }
+    for i, r in ipairs(rows) do
+      local y = 192 + (i - 1) * 20
+      label(r[2], 20, y, 120)
+      layout[r[1]] = { PrettyName = "Results~" .. r[2], Style = "Text", Position = { 145, y }, Size = { 235, 16 }, FontSize = 11 }
+    end
+
+    label("Refresh", 20, 432, 90)
+    layout["Refresh"] = { PrettyName = "Refresh", Style = "Button", Position = { 115, 430 }, Size = { 60, 20 }, Legend = "Refresh" }
+    label("Polling", 180, 432, 60)
+    layout["NextPoll"] = { PrettyName = "Schedule~Next Poll", Style = "Text", Position = { 310, 432 }, Size = { 75, 16 }, FontSize = 10 }
+    layout["PollEnable"] = { PrettyName = "Setup~Polling Enable", Style = "Button", Position = { 245, 430 }, Size = { 60, 20 }, Legend = "Enable" }
+
+  elseif page == "Schedule" then
+    local slots = props["Schedule Slots"].Value
+    local h = 120 + slots * 24
+    box("Polling Schedule (Core local time)", 10, 10, 380, h)
+    label("On", 20, 32, 30, 16, "Center")
+    label("Active", 52, 32, 40, 16, "Center")
+    label("Start", 96, 32, 80, 16, "Center")
+    label("End", 180, 32, 80, 16, "Center")
+    label("Rate", 264, 32, 116, 16, "Center")
+    for i = 1, slots do
+      local y = 52 + (i - 1) * 24
+      label(tostring(i), 6, y + 1, 12, 16, "Center")
+      layout[SlotLayoutName("SlotEnable", i, slots)] = { PrettyName = "Schedule~Slot " .. i .. "~Enable", Style = "Button", Position = { 22, y }, Size = { 26, 20 } }
+      layout[SlotLayoutName("SlotActive", i, slots)] = { PrettyName = "Schedule~Slot " .. i .. "~Active", Style = "Led", Color = { 0, 200, 0 }, Position = { 64, y + 2 }, Size = { 16, 16 } }
+      layout[SlotLayoutName("SlotStart", i, slots)] = { PrettyName = "Schedule~Slot " .. i .. "~Start", Style = "Text", Position = { 96, y }, Size = { 80, 20 }, FontSize = 11 }
+      layout[SlotLayoutName("SlotEnd", i, slots)] = { PrettyName = "Schedule~Slot " .. i .. "~End", Style = "Text", Position = { 180, y }, Size = { 80, 20 }, FontSize = 11 }
+      layout[SlotLayoutName("SlotRate", i, slots)] = { PrettyName = "Schedule~Slot " .. i .. "~Rate", Style = "ComboBox", Position = { 264, y }, Size = { 116, 20 }, FontSize = 11 }
+    end
+    local y = 60 + slots * 24
+    label("Outside ranges", 20, y, 120)
+    layout["DefaultRate"] = { PrettyName = "Schedule~Default Rate", Style = "ComboBox", Position = { 145, y }, Size = { 116, 20 }, FontSize = 11 }
+    label("Active", 20, y + 24, 120)
+    layout["ActiveSlot"] = { PrettyName = "Schedule~Active Slot", Style = "Text", Position = { 145, y + 24 }, Size = { 235, 16 }, FontSize = 11 }
+    label("Schedule check", 20, y + 44, 120)
+    layout["ScheduleStatus"] = { PrettyName = "Schedule~Status", Style = "Text", Position = { 145, y + 44 }, Size = { 235, 16 }, FontSize = 10 }
+    table.insert(graphics, {
+      Type = "Text", Position = { 20, y + 64 }, Size = { 360, 16 }, FontSize = 9, HTextAlign = "Left",
+      Text = "Times: 16:00, 4pm, 4:30 pm, 1630. Ranges may cross midnight. First enabled match wins.",
+    })
+
+  elseif page == "Log" then
+    box("Traffic Level Change Log (" .. props["Log Mode"].Value .. ")", 10, 10, 560, 400)
+    layout["LogList"] = { PrettyName = "Log~List", Style = "ListBox", Position = { 20, 32 }, Size = { 540, 290 }, FontSize = 10 }
+    label("Last change", 20, 330, 90)
+    layout["LogLast"] = { PrettyName = "Log~Last Change", Style = "Text", Position = { 115, 330 }, Size = { 445, 16 }, FontSize = 10 }
+    label("File (media/)", 20, 354, 90)
+    layout["LogFileName"] = { PrettyName = "Log~File Name", Style = "Text", Position = { 115, 352 }, Size = { 220, 20 }, FontSize = 11 }
+    layout["ClearLog"] = { PrettyName = "Log~Clear List", Style = "Button", Position = { 480, 352 }, Size = { 80, 20 }, Legend = "Clear List" }
+    label("Log status", 20, 380, 90)
+    layout["LogStatus"] = { PrettyName = "Log~Status", Style = "Text", Position = { 115, 380 }, Size = { 445, 16 }, FontSize = 10 }
+
+  elseif page == "Setup" then
+    box("Provider & Location", 10, 10, 380, 230)
+    local rows = {
+      { "Provider", "Provider", "ComboBox" },
+      { "APIKey", "API Key", "Text" },
+      { "Latitude", "Latitude", "Text" },
+      { "Longitude", "Longitude", "Text" },
+      { "Units", "Units", "ComboBox" },
+      { "Zoom", "Zoom (Azure)", "Text" },
+      { "Bearing", "Bearing ° (Google)", "Text" },
+      { "ProbeDistance", "Probe m (Google)", "Text" },
+    }
+    for i, r in ipairs(rows) do
+      local y = 34 + (i - 1) * 22
+      label(r[2], 20, y, 120)
+      layout[r[1]] = { PrettyName = "Setup~" .. r[2], Style = r[3], Position = { 145, y }, Size = { 235, 18 }, FontSize = 11 }
+    end
+    label("Speed Intervals (Google)", 20, 212, 160)
+    layout["UseIntervals"] = { PrettyName = "Setup~Use Speed Intervals", Style = "Button", Position = { 185, 210 }, Size = { 40, 20 }, Legend = "On" }
+
+    box("Classification (speed vs free-flow)", 10, 250, 380, 100)
+    local th = {
+      { "FreeFlowMin", "Free Flow if ≥" },
+      { "ModerateMin", "Moderate if ≥" },
+      { "HeavyMin", "Heavy if ≥ (else Severe)" },
+    }
+    for i, r in ipairs(th) do
+      local y = 274 + (i - 1) * 22
+      label(r[2], 20, y, 200)
+      layout[r[1]] = { PrettyName = "Setup~" .. r[2], Style = "Text", Position = { 225, y }, Size = { 70, 18 }, FontSize = 11 }
+    end
+
+    box("Polling & Cost (schedule on Schedule page)", 10, 360, 380, 100)
+    label("Current rate", 20, 384, 120)
+    layout["CurrentRate"] = { PrettyName = "Schedule~Current Rate", Style = "Text", Position = { 145, 384 }, Size = { 235, 16 }, FontSize = 11 }
+    label("Est. calls / month", 20, 408, 120)
+    layout["EstMonthlyCalls"] = { PrettyName = "Setup~Est Monthly Calls", Style = "Text", Position = { 145, 408 }, Size = { 235, 16 }, FontSize = 11 }
+    label("Est. list cost / month", 20, 430, 120)
+    layout["EstMonthlyCost"] = { PrettyName = "Setup~Est Monthly Cost", Style = "Text", Position = { 145, 430 }, Size = { 235, 16 }, FontSize = 11 }
+  end
+
+  return layout, graphics
+end
+
+function GetComponents(props)
+  return {}
+end
+
+------------------------------------------------------------------------------
+-- Runtime
+------------------------------------------------------------------------------
+if Controls then
+
+  rapidjson = require("rapidjson")
+
+  DebugLevel = Properties["Debug Print"].Value
+
+  -- List prices per 1,000 calls (USD) and monthly free allowance. Verify against
+  -- current rate cards; these only drive the Setup-page estimate.
+  PriceTable = {
+    ["Azure Maps"]  = { free = 1000, per1k = 4.50 },  -- Gen2 Traffic meter
+    ["Google Maps"] = { free = 5000, per1k = 10.00 }, -- Compute Routes Pro, first tier
+  }
+
+  LevelNames = { [0] = "Unknown", "Free Flow", "Moderate", "Heavy", "Severe", "Road Closed" }
+
+  FRCNames = {
+    FRC0 = "Motorway / Freeway",
+    FRC1 = "Major Road",
+    FRC2 = "Other Major Road",
+    FRC3 = "Secondary Road",
+    FRC4 = "Local Connecting Road",
+    FRC5 = "Local Road (High Importance)",
+    FRC6 = "Local Road",
+  }
+
+  SlotCount = Properties["Schedule Slots"].Value
+  LogMode = Properties["Log Mode"].Value
+  LogMax = Properties["Log Max Entries"].Value
+  LogToList = (LogMode == "ListBox" or LogMode == "ListBox + File")
+  LogToFile = (LogMode == "File" or LogMode == "ListBox + File")
+
+  RequestInFlight = false
+  LastResult = nil
+  LastPollTime = nil
+  CurrentLevel = 0
+  LogEntries = {}
+  SlotCache = {}
+  SchedTimer = Timer.New()
+
+  function Dbg(level, msg)
+    if DebugLevel == "None" then return end
+    if level == "Verbose" and DebugLevel ~= "Verbose" then return end
+    print("[TrafficLevel] " .. msg)
+  end
+
+  -- Only write Status when it actually changes, so monitoring sees real state
+  -- changes and not routine poll activity.
+  function SetStatus(code, text)
+    if Controls.Status.Value ~= code then Controls.Status.Value = code end
+    if Controls.Status.String ~= text then Controls.Status.String = text end
+  end
+
+  -- Speeds from APIs are in KMPH (Google computed from m/s); convert as needed.
+  function SpeedString(kmh)
+    if kmh == nil then return "--" end
+    if Controls.Units.String == "MPH" then
+      return string.format("%.0f mph", kmh * 0.621371)
+    end
+    return string.format("%.0f km/h", kmh)
+  end
+
+  function SecondsString(s)
+    if s == nil then return "--" end
+    s = math.floor(s + 0.5)
+    if s >= 60 then
+      return string.format("%dm %02ds", s // 60, s % 60)
+    end
+    return string.format("%ds", s)
+  end
+
+  function ClearResults()
+    for _, n in ipairs({ "CurrentSpeed", "FreeFlowSpeed", "SpeedRatio", "CurrentTravelTime",
+      "FreeFlowTravelTime", "Delay", "Confidence", "RoadClass", "CongestedShare", "RouteDistance" }) do
+      Controls[n].String = "--"
+    end
+  end
+
+  function SetLevel(level)
+    if level ~= CurrentLevel then
+      LogChange(CurrentLevel, level)
+      CurrentLevel = level
+    end
+    Controls.TrafficLevel.Value = level
+    Controls.LevelText.String = LevelNames[level] or "Unknown"
+    for i = 1, 5 do
+      Controls.LevelLED[i].Boolean = (i == level)
+    end
+  end
+
+  function ClassifyRatio(ratio)
+    local pct = ratio * 100
+    if pct >= Controls.FreeFlowMin.Value then return 1 end
+    if pct >= Controls.ModerateMin.Value then return 2 end
+    if pct >= Controls.HeavyMin.Value then return 3 end
+    return 4
+  end
+
+  function ParseCoordinate(str, limit)
+    local v = tonumber(str)
+    if v == nil or v < -limit or v > limit then return nil end
+    return v
+  end
+
+  -- Destination point from start, bearing (deg) and distance (m) on a sphere.
+  function OffsetPoint(lat, lon, bearingDeg, distM)
+    local R = 6371008.8
+    local d = distM / R
+    local th = math.rad(bearingDeg)
+    local p1 = math.rad(lat)
+    local l1 = math.rad(lon)
+    local p2 = math.asin(math.sin(p1) * math.cos(d) + math.cos(p1) * math.sin(d) * math.cos(th))
+    local l2 = l1 + math.atan(math.sin(th) * math.sin(d) * math.cos(p1), math.cos(d) - math.sin(p1) * math.sin(p2))
+    l2 = (l2 + 3 * math.pi) % (2 * math.pi) - math.pi
+    return math.deg(p2), math.deg(l2)
+  end
+
+  function ParseDuration(s)
+    if type(s) == "number" then return s end
+    if type(s) ~= "string" then return nil end
+    return tonumber(string.match(s, "^([%d%.]+)s?$"))
+  end
+
+  function ExtractError(code, data)
+    local msg = nil
+    if data and #data > 0 then
+      local ok, obj = pcall(rapidjson.decode, data)
+      if ok and type(obj) == "table" and type(obj.error) == "table" then
+        msg = obj.error.message
+      end
+    end
+    return msg or ("HTTP " .. tostring(code))
+  end
+
+  function HandleHttpError(code, data, err)
+    if code == nil or code == 0 then
+      SetStatus(2, "No response: " .. tostring(err or "check Core DNS / gateway"))
+    elseif code == 401 or code == 403 then
+      SetStatus(2, "Auth failed: " .. ExtractError(code, data))
+    elseif code == 429 then
+      SetStatus(1, "Rate limited / quota exceeded")
+    else
+      SetStatus(2, ExtractError(code, data))
+    end
+    LastResult = nil
+    ClearResults()
+    SetLevel(0)
+  end
+
+  ---------------------------------------------------------------- Azure Maps
+  function RequestAzure(lat, lon, key)
+    local url = string.format(
+      "https://atlas.microsoft.com/traffic/flow/segment/json?api-version=1.0&style=absolute&zoom=%d&unit=KMPH&query=%.6f,%.6f",
+      math.floor(Controls.Zoom.Value), lat, lon)
+    Dbg("Basic", "GET " .. url)
+    RequestInFlight = true
+    HttpClient.Download({
+      Url = url,
+      Headers = { ["subscription-key"] = key, ["Accept"] = "application/json" },
+      Timeout = 15,
+      EventHandler = function(tbl, code, data, err, headers)
+        RequestInFlight = false
+        Dbg("Verbose", "Azure " .. tostring(code) .. ": " .. tostring(data))
+        if code ~= 200 then HandleHttpError(code, data, err) return end
+        local ok, obj = pcall(rapidjson.decode, data)
+        if not ok or type(obj) ~= "table" or type(obj.flowSegmentData) ~= "table" then
+          SetStatus(2, "Unexpected Azure response") SetLevel(0) return
+        end
+        LastResult = { provider = "Azure Maps", data = obj.flowSegmentData, time = os.date("%Y-%m-%d %H:%M:%S") }
+        ParseAzure(obj.flowSegmentData)
+      end,
+    })
+  end
+
+  function ParseAzure(f)
+    local cur, free = tonumber(f.currentSpeed), tonumber(f.freeFlowSpeed)
+    local curT, freeT = tonumber(f.currentTravelTime), tonumber(f.freeFlowTravelTime)
+    local conf = tonumber(f.confidence)
+
+    Controls.CurrentSpeed.String = SpeedString(cur)
+    Controls.FreeFlowSpeed.String = SpeedString(free)
+    Controls.CurrentTravelTime.String = SecondsString(curT)
+    Controls.FreeFlowTravelTime.String = SecondsString(freeT)
+    Controls.Delay.String = (curT and freeT) and SecondsString(math.max(0, curT - freeT)) or "--"
+    Controls.Confidence.String = conf and string.format("%.0f%%", conf * 100) or "--"
+    Controls.RoadClass.String = FRCNames[f.frc] or tostring(f.frc or "--")
+    Controls.CongestedShare.String = "n/a (Google only)"
+    Controls.RouteDistance.String = "n/a (Google only)"
+
+    local level = 0
+    local ratio = nil
+    if f.roadClosure == true then
+      level = 5
+    elseif cur and free and free > 0 then
+      ratio = math.min(cur / free, 1.0)
+      level = ClassifyRatio(ratio)
+    end
+    Controls.SpeedRatio.String = ratio and string.format("%.0f%%", ratio * 100) or "--"
+    Controls.LastUpdate.String = (LastResult and LastResult.time) or os.date("%Y-%m-%d %H:%M:%S")
+
+    if level == 0 then
+      SetStatus(1, "No speed data for nearest segment")
+    elseif conf and conf < 0.5 then
+      SetStatus(1, "OK - low confidence (mostly historical data)")
+    else
+      SetStatus(0, "OK - Azure Maps")
+    end
+    SetLevel(level)
+  end
+
+  ---------------------------------------------------------------- Google Maps
+  function RequestGoogle(lat, lon, key)
+    local dLat, dLon = OffsetPoint(lat, lon, Controls.Bearing.Value, Controls.ProbeDistance.Value)
+    local body = {
+      origin = { location = { latLng = { latitude = lat, longitude = lon } } },
+      destination = { location = { latLng = { latitude = dLat, longitude = dLon } } },
+      travelMode = "DRIVE",
+      routingPreference = "TRAFFIC_AWARE",
+    }
+    local fieldMask = "routes.duration,routes.staticDuration,routes.distanceMeters"
+    if Controls.UseIntervals.Boolean then
+      body.extraComputations = { "TRAFFIC_ON_POLYLINE" }
+      fieldMask = fieldMask .. ",routes.travelAdvisory.speedReadingIntervals"
+    end
+    local payload = rapidjson.encode(body)
+    Dbg("Basic", "POST computeRoutes " .. payload)
+    RequestInFlight = true
+    HttpClient.Upload({
+      Url = "https://routes.googleapis.com/directions/v2:computeRoutes",
+      Method = "POST",
+      Data = payload,
+      Headers = {
+        ["Content-Type"] = "application/json",
+        ["X-Goog-Api-Key"] = key,
+        ["X-Goog-FieldMask"] = fieldMask,
+      },
+      Timeout = 15,
+      EventHandler = function(tbl, code, data, err, headers)
+        RequestInFlight = false
+        Dbg("Verbose", "Google " .. tostring(code) .. ": " .. tostring(data))
+        if code ~= 200 then HandleHttpError(code, data, err) return end
+        local ok, obj = pcall(rapidjson.decode, data)
+        if not ok or type(obj) ~= "table" then
+          SetStatus(2, "Unexpected Google response") SetLevel(0) return
+        end
+        if type(obj.routes) ~= "table" or obj.routes[1] == nil then
+          ClearResults() SetLevel(0)
+          SetStatus(1, "No drivable route at this point/bearing")
+          return
+        end
+        LastResult = { provider = "Google Maps", data = obj.routes[1], time = os.date("%Y-%m-%d %H:%M:%S") }
+        ParseGoogle(obj.routes[1])
+      end,
+    })
+  end
+
+  -- Returns congested share (0..1), interval-based level, worst label
+  function AnalyzeIntervals(intervals)
+    if type(intervals) ~= "table" or #intervals == 0 then return nil end
+    local total, slow, jam = 0, 0, 0
+    for _, iv in ipairs(intervals) do
+      local s = tonumber(iv.startPolylinePointIndex) or 0
+      local e = tonumber(iv.endPolylinePointIndex) or s
+      local span = math.max(e - s, 0)
+      total = total + span
+      if iv.speed == "SLOW" then slow = slow + span
+      elseif iv.speed == "TRAFFIC_JAM" then jam = jam + span end
+    end
+    if total == 0 then return nil end
+    local jamShare, slowShare = jam / total, slow / total
+    local level = 1
+    if jamShare >= 0.5 then level = 4
+    elseif jam > 0 or slowShare >= 0.5 then level = 3
+    elseif slow > 0 then level = 2 end
+    return (slow + jam) / total, level
+  end
+
+  function ParseGoogle(r)
+    local dur = ParseDuration(r.duration)
+    local sdur = ParseDuration(r.staticDuration)
+    local dist = tonumber(r.distanceMeters)
+
+    local curKmh = (dur and dist and dur > 0) and (dist / dur * 3.6) or nil
+    local freeKmh = (sdur and dist and sdur > 0) and (dist / sdur * 3.6) or nil
+
+    Controls.CurrentSpeed.String = SpeedString(curKmh)
+    Controls.FreeFlowSpeed.String = SpeedString(freeKmh)
+    Controls.CurrentTravelTime.String = SecondsString(dur)
+    Controls.FreeFlowTravelTime.String = SecondsString(sdur)
+    Controls.Delay.String = (dur and sdur) and SecondsString(math.max(0, dur - sdur)) or "--"
+    Controls.Confidence.String = "n/a (Azure only)"
+    Controls.RoadClass.String = "n/a (Azure only)"
+
+    if dist then
+      if Controls.Units.String == "MPH" then
+        Controls.RouteDistance.String = string.format("%.2f mi", dist / 1609.344)
+      else
+        Controls.RouteDistance.String = string.format("%.2f km", dist / 1000)
+      end
+    else
+      Controls.RouteDistance.String = "--"
+    end
+
+    local level, ratio = 0, nil
+    if dur and sdur and dur > 0 then
+      ratio = math.min(sdur / dur, 1.0)
+      level = ClassifyRatio(ratio)
+    end
+
+    local share, ivLevel = nil, nil
+    if Controls.UseIntervals.Boolean and type(r.travelAdvisory) == "table" then
+      share, ivLevel = AnalyzeIntervals(r.travelAdvisory.speedReadingIntervals)
+    end
+    if share then
+      Controls.CongestedShare.String = string.format("%.0f%%", share * 100)
+      if ivLevel > level then level = ivLevel end
+    else
+      Controls.CongestedShare.String = Controls.UseIntervals.Boolean and "--" or "off"
+    end
+
+    Controls.SpeedRatio.String = ratio and string.format("%.0f%%", ratio * 100) or "--"
+    Controls.LastUpdate.String = (LastResult and LastResult.time) or os.date("%Y-%m-%d %H:%M:%S")
+
+    if level == 0 then
+      SetStatus(1, "Route returned without durations")
+    elseif dist and dist > Controls.ProbeDistance.Value * 3 then
+      SetStatus(1, "OK - route detoured; check bearing / one-way roads")
+    else
+      SetStatus(0, "OK - Google Maps")
+    end
+    SetLevel(level)
+  end
+
+  ---------------------------------------------------------------- Control flow
+  function Poll()
+    if RequestInFlight then
+      Dbg("Basic", "Request already in flight; skipping")
+      return
+    end
+    local lat = ParseCoordinate(Controls.Latitude.String, 90)
+    local lon = ParseCoordinate(Controls.Longitude.String, 180)
+    local key = Controls.APIKey.String
+    if lat == nil or lon == nil then
+      SetStatus(4, "Enter a valid latitude / longitude") SetLevel(0) return
+    end
+    if key == nil or key == "" then
+      SetStatus(4, "Enter an API key") SetLevel(0) return
+    end
+    LastPollTime = os.time()
+    if Controls.Provider.String == "Google Maps" then
+      RequestGoogle(lat, lon, key)
+    else
+      RequestAzure(lat, lon, key)
+    end
+  end
+
+  ---------------------------------------------------------------- Schedule
+  -- Slot control accessor: Q-SYS returns a bare control (not a table) when Count == 1
+  function SlotCtl(name, i)
+    if SlotCount == 1 then return Controls[name] end
+    return Controls[name][i]
+  end
+
+  -- "16:00", "4pm", "4:30 pm", "1630", "16", "noon", "midnight" -> minutes since midnight
+  function ParseTime(str)
+    if type(str) ~= "string" then return nil end
+    local t = string.lower(str):gsub("%s+", ""):gsub("%.", "")
+    if t == "" then return nil end
+    if t == "noon" then return 720 end
+    if t == "midnight" then return 0 end
+    local h, m, ap = string.match(t, "^(%d%d?):(%d%d)([ap]m?)$")
+    if not h then h, ap = string.match(t, "^(%d%d?)([ap]m?)$") m = "0" end
+    if not h then h, m = string.match(t, "^(%d%d?):(%d%d)$") end
+    if not h then h, m = string.match(t, "^(%d%d)(%d%d)$") end
+    if not h then h = string.match(t, "^(%d%d?)$") m = "0" end
+    if not h then return nil end
+    h, m = tonumber(h), tonumber(m)
+    if m > 59 then return nil end
+    if ap then
+      if h < 1 or h > 12 then return nil end
+      if string.sub(ap, 1, 1) == "a" then
+        if h == 12 then h = 0 end
+      else
+        if h ~= 12 then h = h + 12 end
+      end
+    end
+    if h == 24 and m == 0 then return 0 end
+    if h > 23 then return nil end
+    return h * 60 + m
+  end
+
+  function FormatMinutes(mins)
+    return string.format("%02d:%02d", mins // 60, mins % 60)
+  end
+
+  function RateFromString(str)
+    if str == nil or str == "" or str == "No Polling" then return 0 end
+    return tonumber(string.match(str, "(%d+)")) or 0
+  end
+
+  function RateLabel(rate)
+    if rate == 0 then return "No Polling" end
+    return "every " .. rate .. " min"
+  end
+
+  -- start == end means all day; start > end wraps midnight
+  function InRange(m, s, e)
+    if s == e then return true end
+    if s < e then return m >= s and m < e end
+    return m >= s or m < e
+  end
+
+  function RebuildSchedule()
+    SlotCache = {}
+    local problems = {}
+    for i = 1, SlotCount do
+      local en = SlotCtl("SlotEnable", i).Boolean
+      local s = ParseTime(SlotCtl("SlotStart", i).String)
+      local e = ParseTime(SlotCtl("SlotEnd", i).String)
+      local entry = { enabled = en, s = s, e = e, rate = RateFromString(SlotCtl("SlotRate", i).String) }
+      if en and (s == nil or e == nil) then
+        entry.enabled = false
+        table.insert(problems, "Slot " .. i .. ": bad " .. (s == nil and "start" or "end") .. " time")
+      end
+      SlotCache[i] = entry
+    end
+    if #problems > 0 then
+      Controls.ScheduleStatus.String = table.concat(problems, "; ")
+    else
+      Controls.ScheduleStatus.String = "OK"
+    end
+  end
+
+  -- Returns rate (minutes, 0 = no polling) and slot index (nil = default)
+  function RateAt(minuteOfDay)
+    for i = 1, SlotCount do
+      local c = SlotCache[i]
+      if c and c.enabled and InRange(minuteOfDay, c.s, c.e) then
+        return c.rate, i
+      end
+    end
+    return RateFromString(Controls.DefaultRate.String), nil
+  end
+
+  function UpdateCostEstimate()
+    local perDay = 0
+    if Controls.PollEnable.Boolean then
+      for m = 0, 1439 do
+        local rate = RateAt(m)
+        if rate > 0 then perDay = perDay + 1 / rate end
+      end
+    end
+    local calls = math.floor(perDay * 30 + 0.5)
+    Controls.EstMonthlyCalls.String = string.format("%d (%d / day, per schedule)", calls, math.floor(perDay + 0.5))
+    local p = PriceTable[Controls.Provider.String] or PriceTable["Azure Maps"]
+    local cost = math.max(0, calls - p.free) * p.per1k / 1000
+    Controls.EstMonthlyCost.String = string.format("$%.2f (after %d free; this instance only)", cost, p.free)
+  end
+
+  function ScheduleTick()
+    local now = os.date("*t")
+    local rate, slot = RateAt(now.hour * 60 + now.min)
+    for i = 1, SlotCount do
+      SlotCtl("SlotActive", i).Boolean = (slot == i)
+    end
+    if slot then
+      local c = SlotCache[slot]
+      Controls.ActiveSlot.String = string.format("Slot %d (%s - %s)", slot, FormatMinutes(c.s), FormatMinutes(c.e))
+    else
+      Controls.ActiveSlot.String = "Default (outside ranges)"
+    end
+    Controls.CurrentRate.String = RateLabel(rate)
+
+    if not Controls.PollEnable.Boolean then
+      Controls.NextPoll.String = "Disabled"
+      return
+    end
+    if rate == 0 then
+      Controls.NextPoll.String = "No polling"
+      return
+    end
+    if LastPollTime == nil or os.time() - LastPollTime >= rate * 60 - 2 then
+      Poll()
+    end
+    if LastPollTime then
+      Controls.NextPoll.String = os.date("%H:%M", LastPollTime + rate * 60)
+    else
+      Controls.NextPoll.String = "Pending"
+    end
+  end
+
+  function StartPolling()
+    RebuildSchedule()
+    UpdateCostEstimate()
+    ScheduleTick()
+  end
+
+  SchedTimer.EventHandler = function() ScheduleTick() end
+
+  ---------------------------------------------------------------- Logging
+  function CsvField(v)
+    v = tostring(v or "")
+    if string.find(v, '[,"\n]') then v = '"' .. v:gsub('"', '""') .. '"' end
+    return v
+  end
+
+  function LogFilePath()
+    local name = Controls.LogFileName.String
+    if name == nil or name == "" then name = "TrafficLevelLog.csv" end
+    name = name:gsub("[^%w%._%-]", "_"):gsub("%.%.+", ".")
+    return "media/" .. name
+  end
+
+  function PushListEntry(text)
+    table.insert(LogEntries, 1, text)
+    while #LogEntries > LogMax do table.remove(LogEntries) end
+    Controls.LogList.Choices = LogEntries
+  end
+
+  function WriteLogFile(fields)
+    local path = LogFilePath()
+    local ok, err = pcall(function()
+      local exists = io.open(path, "r")
+      if exists then exists:close() end
+      local f = assert(io.open(path, "a"))
+      if not exists then
+        f:write("Timestamp,Provider,From,To,SpeedRatio,CurrentSpeed,FreeFlowSpeed,Delay,Latitude,Longitude,Status\n")
+      end
+      local out = {}
+      for _, v in ipairs(fields) do table.insert(out, CsvField(v)) end
+      f:write(table.concat(out, ",") .. "\n")
+      f:close()
+    end)
+    if ok then
+      Controls.LogStatus.String = "Wrote " .. path
+    else
+      Controls.LogStatus.String = "File write failed: " .. tostring(err)
+    end
+  end
+
+  function LogChange(fromLevel, toLevel)
+    if LogMode == "None" then return end
+    local ts = os.date("%Y-%m-%d %H:%M:%S")
+    local fromName, toName = LevelNames[fromLevel] or "?", LevelNames[toLevel] or "?"
+    local detail
+    if toLevel == 0 then
+      detail = Controls.Status.String
+    else
+      detail = string.format("%s, %s, delay %s", Controls.SpeedRatio.String, Controls.CurrentSpeed.String, Controls.Delay.String)
+    end
+    local line = string.format("%s  %s -> %s  (%s)", ts, fromName, toName, detail)
+    Controls.LogLast.String = line
+    if LogToList then PushListEntry(line) end
+    if LogToFile then
+      WriteLogFile({ ts, Controls.Provider.String, fromName, toName, Controls.SpeedRatio.String,
+        Controls.CurrentSpeed.String, Controls.FreeFlowSpeed.String, Controls.Delay.String,
+        Controls.Latitude.String, Controls.Longitude.String, Controls.Status.String })
+    end
+    Dbg("Basic", "Level change: " .. line)
+  end
+
+  -- On start, refill the ListBox from the tail of the CSV so the audit survives reboots
+  function LoadLogFromFile()
+    if not (LogToList and LogToFile) then return end
+    local path = LogFilePath()
+    local ok = pcall(function()
+      local f = io.open(path, "r")
+      if not f then return end
+      local rows = {}
+      local first = true
+      for ln in f:lines() do
+        if first then first = false
+        elseif ln ~= "" then
+          table.insert(rows, ln)
+          if #rows > LogMax then table.remove(rows, 1) end
+        end
+      end
+      f:close()
+      for _, ln in ipairs(rows) do
+        local ts, prov, from, to, ratio = string.match(ln, '^([^,]*),([^,]*),([^,]*),([^,]*),([^,]*)')
+        if ts then
+          table.insert(LogEntries, 1, string.format("%s  %s -> %s  (%s, %s)", ts, from, to, ratio, prov))
+        end
+      end
+      Controls.LogList.Choices = LogEntries
+      Controls.LogStatus.String = "Loaded " .. #rows .. " entries from " .. path
+    end)
+    if not ok then Controls.LogStatus.String = "Could not read " .. path end
+  end
+
+  -- Coalesce bursts of setting changes (e.g. lat + long arriving on pins together)
+  DebounceTimer = Timer.New()
+  DebounceTimer.EventHandler = function()
+    DebounceTimer:Stop()
+    Poll()
+  end
+  function RequestSoon()
+    DebounceTimer:Stop()
+    DebounceTimer:Start(0.75)
+  end
+
+  -- Re-render the last response (e.g. after a Units change) without a new API call
+  function Rerender()
+    if LastResult == nil then return end
+    if LastResult.provider == "Azure Maps" then ParseAzure(LastResult.data)
+    else ParseGoogle(LastResult.data) end
+  end
+
+  -- Defaults on first load
+  Controls.Provider.Choices = { "Azure Maps", "Google Maps" }
+  Controls.Units.Choices = { "MPH", "KMPH" }
+  if Controls.Provider.String == "" then Controls.Provider.String = "Azure Maps" end
+  if Controls.Units.String == "" then Controls.Units.String = "MPH" end
+  if Controls.DefaultRate.String == "" then Controls.DefaultRate.String = "15 min" end
+  if Controls.LogFileName.String == "" then Controls.LogFileName.String = "TrafficLevelLog.csv" end
+  Controls.DefaultRate.Choices = RateChoices
+
+  -- First load: seed the example schedule (4-6pm 10 min, 6-9pm 5 min, 9pm-4pm 20 min)
+  SeedSchedule = {
+    { "16:00", "18:00", "10 min" },
+    { "18:00", "21:00", "5 min" },
+    { "21:00", "16:00", "20 min" },
+  }
+  AnyStartSet = false
+  for i = 1, SlotCount do
+    SlotCtl("SlotRate", i).Choices = RateChoices
+    if SlotCtl("SlotStart", i).String ~= "" then AnyStartSet = true end
+  end
+  if not AnyStartSet then
+    for i = 1, SlotCount do
+      if SeedSchedule[i] then
+        SlotCtl("SlotStart", i).String = SeedSchedule[i][1]
+        SlotCtl("SlotEnd", i).String = SeedSchedule[i][2]
+        SlotCtl("SlotRate", i).String = SeedSchedule[i][3]
+        SlotCtl("SlotEnable", i).Boolean = true
+      else
+        SlotCtl("SlotRate", i).String = "No Polling"
+      end
+    end
+  end
+  if Controls.ProbeDistance.Value < 100 then Controls.ProbeDistance.Value = 500 end
+  if Controls.Zoom.Value == 0 then Controls.Zoom.Value = 10 end
+  if Controls.FreeFlowMin.Value == 0 and Controls.ModerateMin.Value == 0 and Controls.HeavyMin.Value == 0 then
+    Controls.FreeFlowMin.Value = 85
+    Controls.ModerateMin.Value = 65
+    Controls.HeavyMin.Value = 40
+  end
+
+  Controls.Refresh.EventHandler = function() Poll() end
+  Controls.PollEnable.EventHandler = function() StartPolling() end
+  Controls.DefaultRate.EventHandler = function() StartPolling() end
+  for i = 1, SlotCount do
+    for _, n in ipairs({ "SlotEnable", "SlotStart", "SlotEnd", "SlotRate" }) do
+      SlotCtl(n, i).EventHandler = function() StartPolling() end
+    end
+  end
+  Controls.ClearLog.EventHandler = function()
+    LogEntries = {}
+    Controls.LogList.Choices = LogEntries
+    Controls.LogStatus.String = "List cleared (file untouched)"
+  end
+  Controls.LogFileName.EventHandler = function()
+    Controls.LogStatus.String = "Logging to " .. LogFilePath()
+  end
+  Controls.Provider.EventHandler = function() LastResult = nil LastPollTime = nil ClearResults() SetLevel(0) StartPolling() end
+  Controls.Units.EventHandler = function() Rerender() end
+  for _, n in ipairs({ "FreeFlowMin", "ModerateMin", "HeavyMin" }) do
+    Controls[n].EventHandler = function() Rerender() end
+  end
+  for _, n in ipairs({ "Latitude", "Longitude", "APIKey", "Bearing", "ProbeDistance", "Zoom", "UseIntervals" }) do
+    Controls[n].EventHandler = function() LastResult = nil RequestSoon() end
+  end
+
+  ClearResults()
+  SetLevel(0)
+  SetStatus(5, "Initializing")
+  if LogMode == "None" then Controls.LogStatus.String = "Logging off (plugin property)" end
+  LoadLogFromFile()
+  StartPolling()
+  SchedTimer:Start(5)
+end

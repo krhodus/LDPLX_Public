@@ -1,0 +1,890 @@
+--[[
+  Ubiquiti UISP Device Monitor - Q-SYS Plugin
+  ------------------------------------------------------------------------------
+  Created by K. Rhodus
+  kevin@lightshownetwork.com
+
+  Polls a Ubiquiti UISP (formerly UNMS) server - self-hosted or UISP Cloud -
+  and reports per-device status. Based on the "UNMS Proxy Monitor" script and
+  built to the same format as the Ruckus Unleashed AP Monitor plugin.
+
+  Transport: HTTPS to the UISP NMS REST API, authenticated with an API token
+  (UISP > Settings > Users > API Tokens, sent as the x-auth-token header).
+
+    GET https://<host>/nms/api/v2.1/devices      -> every device UISP manages
+    GET https://<host>/nms/api/v2.1/nms/version  -> UISP version (optional)
+
+  Property "Number of Devices" sets how many device status blocks are built.
+  Each block can be locked to a specific device with its "Assign" combo box
+  (choices = every device UISP knows, "Name (mac)"); blank blocks auto-fill,
+  sorted by device name. "Site Filter" limits auto-fill, totals and the Assign
+  list to one UISP site; a locked device is always found, whatever its site.
+
+  Each block also has a "Proxy" combo box listing every Q-SYS Monitoring Proxy
+  in the design (components of Type "monitoring_proxy", reached as
+  named components). The block's device is pushed to the chosen proxy:
+    firmware, manufacturer ("Ubiquiti"), model, serial.number (UISP
+    serialNumber, or the MAC when UISP has none),
+    status (Value + String, same as the block's Status), type ("Network").
+  A selected proxy that isn't in the design is kept, never cleared.
+
+  The API token is kept in a hidden Custom Controls text edit (SecretStorage)
+  per QSC's "Storing Secrets in Plugins" example; the visible field shows *'s.
+
+  JSON nulls: rapidjson decodes null to a function (rapidjson.null); every
+  field read goes through Val() so nulls are treated as missing.
+
+  Coding rules followed: no top-level locals (globals only at file scope),
+  locals only inside functions. Script-side control writes do not fire
+  EventHandlers, so there are no re-entrancy guards.
+
+  Version History:
+  v1.0.2 - Per-device Monitoring Proxy association (Proxy combo box).
+  v1.0.1 - Clients removed from status messaging (and Total Clients indicator);
+           per-device status shows Up/Down speed.
+  v1.0.0 - Initial release (from UNMS Proxy Monitor 1.0).
+]]
+
+PluginInfo = {
+  Name = "Ubiquiti~UISP Device Monitor",
+  Version = "1.0.2",
+  BuildVersion = "1.0.2.0",
+  Id = "20b8f16a-a2f4-4323-86ef-efdd628c56bb",
+  Author = "K. Rhodus",
+  Description = "Monitors Ubiquiti UISP / UNMS device status via the UISP NMS REST API (v2.1).",
+}
+
+-- Shared design-time / run-time definitions -----------------------------------
+
+PageNames = { "Setup", "Devices" }
+
+-- Per-device read-only text fields, in display order (key -> control "Dev<key>_<n>")
+DevTextFields = {
+  { key = "Name",     label = "Name",            w = 130 },
+  { key = "MAC",      label = "MAC",             w = 112 },
+  { key = "IP",       label = "IP Address",      w = 98  },
+  { key = "Model",    label = "Model",           w = 104 },
+  { key = "Site",     label = "Site",            w = 104 },
+  { key = "Signal",   label = "Signal",          w = 62  },
+  { key = "Capacity", label = "Up / Down",       w = 104 },
+  { key = "Uptime",   label = "Uptime",          w = 92  },
+  { key = "Firmware", label = "Firmware",        w = 84  },
+}
+
+function DevControlName(key, i)
+  return "Dev" .. key .. "_" .. i
+end
+
+function GetColor(props)
+  return { 0, 111, 255 }
+end
+
+function GetPrettyName(props)
+  return "Ubiquiti UISP\nDevice Monitor v" .. PluginInfo.Version
+end
+
+function GetPages(props)
+  local pages = {}
+  for ix, name in ipairs(PageNames) do
+    table.insert(pages, { name = PageNames[ix] })
+  end
+  return pages
+end
+
+function GetProperties()
+  return {
+    { Name = "Number of Devices", Type = "integer", Min = 1, Max = 64, Value = 4 },
+    { Name = "Debug Print", Type = "enum", Choices = { "None", "Basic", "Verbose" }, Value = "None" },
+  }
+end
+
+function GetControls(props)
+  local n = props["Number of Devices"].Value
+  local ctls = {
+    { Name = "IPAddress",     ControlType = "Text", UserPin = true, PinStyle = "Both" },
+    { Name = "APIToken",      ControlType = "Text", UserPin = true, PinStyle = "Input" },
+    { Name = "SiteFilter",    ControlType = "Text", UserPin = true, PinStyle = "Both" },
+    { Name = "PollInterval",  ControlType = "Knob", ControlUnit = "Integer", Min = 5, Max = 300, DefaultValue = 30, UserPin = true, PinStyle = "Both" },
+    { Name = "Enable",        ControlType = "Button", ButtonType = "Toggle", UserPin = true, PinStyle = "Both" },
+    { Name = "Refresh",       ControlType = "Button", ButtonType = "Trigger", UserPin = true, PinStyle = "Input" },
+    { Name = "Status",        ControlType = "Indicator", IndicatorType = "Status", UserPin = true, PinStyle = "Output" },
+    { Name = "SystemVersion", ControlType = "Indicator", IndicatorType = "Text", UserPin = true, PinStyle = "Output" },
+    { Name = "DevicesOnline", ControlType = "Indicator", IndicatorType = "Text", UserPin = true, PinStyle = "Output" },
+    { Name = "LastUpdate",    ControlType = "Indicator", IndicatorType = "Text", UserPin = true, PinStyle = "Output" },
+  }
+  for i = 1, n do
+    table.insert(ctls, { Name = DevControlName("Status", i), ControlType = "Indicator", IndicatorType = "Status", UserPin = true, PinStyle = "Output" })
+    table.insert(ctls, { Name = DevControlName("Online", i), ControlType = "Indicator", IndicatorType = "Led", UserPin = true, PinStyle = "Output" })
+    for _, f in ipairs(DevTextFields) do
+      table.insert(ctls, { Name = DevControlName(f.key, i), ControlType = "Indicator", IndicatorType = "Text", UserPin = true, PinStyle = "Output" })
+    end
+    table.insert(ctls, { Name = DevControlName("Assign", i), ControlType = "Text", UserPin = true, PinStyle = "Input" })
+    table.insert(ctls, { Name = DevControlName("Proxy", i), ControlType = "Text", UserPin = true, PinStyle = "Input" })
+  end
+  return ctls
+end
+
+function GetControlLayout(props)
+  local layout, graphics = {}, {}
+  local n = props["Number of Devices"].Value
+  local page = PageNames[props["page_index"].Value]
+
+  if page == "Setup" then
+    -- Connection group
+    table.insert(graphics, { Type = "GroupBox", Text = "Connection", Fill = { 236, 236, 236 }, StrokeWidth = 1, CornerRadius = 6, HTextAlign = "Left", Position = { 0, 0 }, Size = { 340, 200 } })
+    local rows = {
+      { "UISP Host", "IPAddress", "Text" },
+      { "API Token", "APIToken", "Text" },
+      { "Site Filter", "SiteFilter", "ComboBox" },
+      { "Poll Interval (s)", "PollInterval", "Text" },
+    }
+    for r, row in ipairs(rows) do
+      local y = 26 + (r - 1) * 24
+      table.insert(graphics, { Type = "Text", Text = row[1], Position = { 8, y }, Size = { 124, 18 }, FontSize = 12, HTextAlign = "Right" })
+      layout[row[2]] = { PrettyName = "Connection~" .. row[1], Style = row[3], Position = { 138, y }, Size = { 192, 18 }, FontSize = 12, Color = { 255, 255, 255 } }
+    end
+    layout["Enable"]  = { PrettyName = "Connection~Enable",  Style = "Button", ButtonStyle = "Toggle",  Legend = "Enable",      Position = { 138, 124 }, Size = { 94, 22 }, FontSize = 12, Color = { 0, 170, 80 } }
+    layout["Refresh"] = { PrettyName = "Connection~Refresh", Style = "Button", ButtonStyle = "Trigger", Legend = "Refresh Now", Position = { 236, 124 }, Size = { 94, 22 }, FontSize = 12 }
+    layout["Status"]  = { PrettyName = "Status", Style = "Text", Position = { 10, 154 }, Size = { 320, 36 }, FontSize = 12 }
+
+    -- System group
+    table.insert(graphics, { Type = "GroupBox", Text = "UISP System", Fill = { 236, 236, 236 }, StrokeWidth = 1, CornerRadius = 6, HTextAlign = "Left", Position = { 0, 208 }, Size = { 340, 102 } })
+    local srows = {
+      { "UISP Version", "SystemVersion" },
+      { "Devices Online", "DevicesOnline" },
+      { "Last Update", "LastUpdate" },
+    }
+    for r, row in ipairs(srows) do
+      local y = 232 + (r - 1) * 24
+      table.insert(graphics, { Type = "Text", Text = row[1], Position = { 8, y }, Size = { 124, 18 }, FontSize = 12, HTextAlign = "Right" })
+      layout[row[2]] = { PrettyName = "System~" .. row[1], Style = "Text", Position = { 138, y }, Size = { 192, 18 }, FontSize = 12 }
+    end
+
+  elseif page == "Devices" then
+    local rowH, rowStep, top = 18, 20, 44
+    local cols = { { key = "Status", label = "Status", w = 230 }, { key = "Online", label = "", w = 18 } }
+    for _, f in ipairs(DevTextFields) do table.insert(cols, f) end
+    table.insert(cols, { key = "Assign", label = "Assign", w = 150 })
+    table.insert(cols, { key = "Proxy", label = "Proxy", w = 150 })
+
+    local totalW = 34
+    for _, c in ipairs(cols) do totalW = totalW + c.w + 4 end
+
+    table.insert(graphics, { Type = "GroupBox", Text = "Devices (" .. n .. ")", Fill = { 236, 236, 236 }, StrokeWidth = 1, CornerRadius = 6, HTextAlign = "Left", Position = { 0, 0 }, Size = { totalW + 6, top + n * rowStep + 8 } })
+
+    -- column headers
+    local x = 34
+    for _, c in ipairs(cols) do
+      if c.label ~= "" then
+        table.insert(graphics, { Type = "Text", Text = c.label, Position = { x, 22 }, Size = { c.w, 18 }, FontSize = 11, FontStyle = "Bold", HTextAlign = "Center" })
+      end
+      x = x + c.w + 4
+    end
+
+    -- one status block (row) per device
+    for i = 1, n do
+      local y = top + (i - 1) * rowStep
+      table.insert(graphics, { Type = "Text", Text = tostring(i), Position = { 6, y }, Size = { 24, rowH }, FontSize = 11, HTextAlign = "Right" })
+      x = 34
+      for _, c in ipairs(cols) do
+        local name = DevControlName(c.key, i)
+        local pretty = "Device " .. i .. "~" .. (c.label ~= "" and c.label or "Online")
+        if c.key == "Online" then
+          layout[name] = { PrettyName = pretty, Style = "Led", Position = { x + 1, y + 1 }, Size = { 16, 16 }, Color = { 0, 200, 0 } }
+        elseif c.key == "Assign" or c.key == "Proxy" then
+          layout[name] = { PrettyName = "Device " .. i .. "~" .. c.key, Style = "ComboBox", Position = { x, y }, Size = { c.w, rowH }, FontSize = 11, Color = { 255, 255, 255 } }
+        else
+          layout[name] = { PrettyName = pretty, Style = "Text", Position = { x, y }, Size = { c.w, rowH }, FontSize = 11 }
+        end
+        x = x + c.w + 4
+      end
+    end
+  end
+
+  return layout, graphics
+end
+
+-- Hidden storage for the API token (QSC "Storing Secrets in Plugins" pattern):
+-- persists with the design, isn't user-facing, only this plugin can read it.
+function GetComponents(props)
+  return {
+    {
+      Name = "SecretStorage",
+      Type = "custom_controls",
+      Properties = {
+        type_1 = 13,   -- Text Edit
+        count_1 = 1,   -- SecretStorage["text.1"]
+      },
+    },
+  }
+end
+
+-- =============================================================================
+-- Runtime
+-- =============================================================================
+if Controls then
+
+  json = require("rapidjson")
+
+  NumDevices = Properties["Number of Devices"].Value
+  DebugLevel = ({ None = 0, Basic = 1, Verbose = 2 })[Properties["Debug Print"].Value] or 0
+
+  HTTP_TIMEOUT = 30        -- seconds per HTTP request (large device lists)
+  VERSION_EVERY = 20       -- re-read UISP version every N polls
+  ALL_SITES = "All Sites"
+  API_PATH = "/nms/api/v2.1"
+
+  ST_OK, ST_COMPROMISED, ST_FAULT, ST_NOTPRESENT, ST_MISSING, ST_INIT = 0, 1, 2, 3, 4, 5
+
+  -- UISP device status enum (overview.status / identification.status).
+  -- counted = false: not an adopted, in-service device, so it is left out of
+  -- the online/offline totals (still shown if a block is assigned to it).
+  DEV_STATE = {
+    active       = { text = "OK",           status = ST_OK,          online = true,  counted = true  },
+    connecting   = { text = "Connecting",   status = ST_INIT,        online = false, counted = true  },
+    disconnected = { text = "Disconnected", status = ST_FAULT,       online = false, counted = true  },
+    inactive     = { text = "Inactive",     status = ST_FAULT,       online = false, counted = true  },
+    unauthorized = { text = "Unauthorized", status = ST_COMPROMISED, online = false, counted = true  },
+    unknown      = { text = "Unknown",      status = ST_COMPROMISED, online = false, counted = true  },
+    custom       = { text = "Custom",       status = ST_COMPROMISED, online = false, counted = true  },
+    disabled     = { text = "Disabled",     status = ST_NOTPRESENT,  online = false, counted = false },
+    discovered   = { text = "Discovered",   status = ST_NOTPRESENT,  online = false, counted = false },
+    proposed     = { text = "Proposed",     status = ST_NOTPRESENT,  online = false, counted = false },
+    unplaced     = { text = "Unplaced",     status = ST_NOTPRESENT,  online = false, counted = false },
+  }
+
+  SessionGen = 0           -- bumps on every (re)connect; stale HTTP callbacks are ignored
+  BaseUrl = nil
+  Busy = false
+  PollCount = 0
+  Devices = {}             -- every device, sorted by name (normalized records)
+  DeviceByKey = {}
+  SystemInfo = {}
+  HaveData = false
+  PollTimer = Timer.New()
+  ChoicesSig = nil         -- signature of the last Assign choice list pushed
+  SiteChoicesSig = nil     -- signature of the last Site Filter choice list pushed
+  StoredToken = SecretStorage["text.1"]
+  PROXY_TYPE = "monitoring_proxy"   -- Monitoring Proxy component type (as reported by the Core)
+  MANUFACTURER = "Ubiquiti"
+  DEVICE_TYPE = "Network"
+  SlotRecs = {}            -- device record currently shown in each block
+  ProxyRefs = {}           -- Component.New() reference per block (nil = none)
+
+  ---------------------------------------------------------------------------
+  -- Utilities
+  ---------------------------------------------------------------------------
+  function Log(level, ...)
+    if DebugLevel >= level then
+      local parts = {}
+      for _, v in ipairs({ ... }) do table.insert(parts, tostring(v)) end
+      print("[UISP] " .. table.concat(parts, " "))
+    end
+  end
+
+  function Trim(s)
+    return ((s or ""):gsub("^%s+", ""):gsub("%s+$", ""))
+  end
+
+  -- rapidjson null (a function) / userdata -> nil
+  function Val(x)
+    local t = type(x)
+    if t == "function" or t == "userdata" then return nil end
+    return x
+  end
+
+  function Str(x)
+    x = Val(x)
+    if x == nil then return nil end
+    x = tostring(x)
+    if x == "" then return nil end
+    return x
+  end
+
+  function Num(x)
+    return tonumber(Val(x))
+  end
+
+  function NormMac(mac)
+    local h = (mac or ""):lower():gsub("[^%x]", "")
+    if #h ~= 12 then return (mac or ""):lower() end
+    return (h:gsub("(%x%x)", "%1:"):sub(1, 17))
+  end
+
+  function FormatUptime(sec)
+    sec = tonumber(sec)
+    if not sec or sec <= 0 then return "--" end
+    sec = math.floor(sec)
+    local d = sec // 86400
+    local h = (sec % 86400) // 3600
+    local m = (sec % 3600) // 60
+    local s = sec % 60
+    if d > 0 then return string.format("%dd %02d:%02d:%02d", d, h, m, s) end
+    return string.format("%02d:%02d:%02d", h, m, s)
+  end
+
+  function Mbps(bps)
+    if not bps then return "--" end
+    return tostring(math.floor(bps / 1000000 + 0.5))
+  end
+
+  function Plural(n, word)
+    return n .. " " .. word .. (n == 1 and "" or "s")
+  end
+
+  -- Accepts "uisp.example.com", "10.0.0.5:8443", "https://host/", "https://host/nms"
+  function BuildBaseUrl(host)
+    host = Trim(host):gsub("/+$", "")
+    host = host:gsub("/nms/api/v2%.1$", ""):gsub("/nms$", "")
+    if not host:match("^https?://") then host = "https://" .. host end
+    return host .. API_PATH
+  end
+
+  ---------------------------------------------------------------------------
+  -- Status helpers
+  ---------------------------------------------------------------------------
+  function SetStatus(code, text)
+    Controls.Status.Value = code
+    Controls.Status.String = text or ""
+    Log(1, "Status:", code, text)
+  end
+
+  function SetSlotStatus(i, code, text)
+    local c = Controls[DevControlName("Status", i)]
+    c.Value = code
+    c.String = text or ""
+    PushProxy(i)
+  end
+
+  function ClearSlot(i)
+    SlotRecs[i] = nil
+    for _, f in ipairs(DevTextFields) do
+      Controls[DevControlName(f.key, i)].String = ""
+    end
+    Controls[DevControlName("Online", i)].Boolean = false
+  end
+
+  function MarkAllSlots(code, text)
+    for i = 1, NumDevices do
+      SetSlotStatus(i, code, text)
+      Controls[DevControlName("Online", i)].Boolean = false
+    end
+  end
+
+  function Fail(code, text)
+    Busy = false
+    SetStatus(code, text)
+    for i = 1, NumDevices do ClearSlot(i) end
+    MarkAllSlots(ST_MISSING, "No data from UISP")
+    Controls.DevicesOnline.String = ""
+  end
+
+  ---------------------------------------------------------------------------
+  -- HTTP layer
+  ---------------------------------------------------------------------------
+  -- GET <BaseUrl><path>; cb(code, body, err)
+  function ApiGet(path, cb)
+    local gen = SessionGen
+    local url = BaseUrl .. path
+    Log(2, "-> GET", url)
+    HttpClient.Download {
+      Url = url,
+      Method = "GET",
+      Headers = {
+        ["Accept"] = "application/json",
+        ["Content-Type"] = "application/json",
+        ["x-auth-token"] = StoredToken.String,
+      },
+      Timeout = HTTP_TIMEOUT,
+      EventHandler = function(tbl, code, body, err, headers)
+        if gen ~= SessionGen then return end      -- stale response from an older session
+        code = math.floor(tonumber(code) or 0)
+        body = body or ""
+        Log(2, "<-", code, path, #body .. " bytes", err or "")
+        if DebugLevel >= 2 and #body > 0 then print(body:sub(1, 600)) end
+        cb(code, body, err)
+      end,
+    }
+  end
+
+  function DecodeJson(body)
+    local ok, data = pcall(json.decode, body)
+    if ok and type(data) == "table" then return data end
+    return nil
+  end
+
+  ---------------------------------------------------------------------------
+  -- Connection
+  ---------------------------------------------------------------------------
+  function Connect()
+    SessionGen = SessionGen + 1
+    Busy = false
+    BaseUrl = nil
+    PollCount = 0
+    if not Controls.Enable.Boolean then return end
+    if Trim(Controls.IPAddress.String) == "" then
+      SetStatus(ST_FAULT, "Enter the UISP host name or IP address")
+      return
+    end
+    if Trim(StoredToken.String) == "" then
+      SetStatus(ST_FAULT, "Enter a UISP API token")
+      return
+    end
+    BaseUrl = BuildBaseUrl(Controls.IPAddress.String)
+    Log(1, "API base:", BaseUrl)
+    SetStatus(ST_INIT, "Connecting to UISP...")
+    Poll()
+  end
+
+  ---------------------------------------------------------------------------
+  -- Polling
+  ---------------------------------------------------------------------------
+  function Poll()
+    if not Controls.Enable.Boolean or Busy then return end
+    if not BaseUrl then
+      Connect()
+      return
+    end
+    Busy = true
+    local steps = {}
+    if PollCount % VERSION_EVERY == 0 then
+      table.insert(steps, FetchVersion)
+    end
+    table.insert(steps, FetchDevices)
+    RunSteps(steps, 1)
+  end
+
+  function RunSteps(steps, ix)
+    if ix > #steps then
+      Busy = false
+      PollCount = PollCount + 1
+      HaveData = true
+      UpdateDisplay()
+      return
+    end
+    steps[ix](function(ok)
+      if ok then RunSteps(steps, ix + 1) else Busy = false end
+    end)
+  end
+
+  -- Optional: a failure here never stops the poll
+  function FetchVersion(done)
+    ApiGet("/nms/version", function(code, body)
+      if code == 200 then
+        local t = DecodeJson(body)
+        SystemInfo.version = t and Str(t.version) or nil
+      end
+      done(true)
+    end)
+  end
+
+  function FetchDevices(done)
+    ApiGet("/devices", function(code, body, err)
+      if code == 0 then
+        Fail(ST_MISSING, "No response from UISP (" .. tostring(err or "timeout") .. ")")
+        done(false)
+      elseif code == 401 or code == 403 then
+        Fail(ST_FAULT, "API token rejected (HTTP " .. code .. ") - check the token")
+        done(false)
+      elseif code ~= 200 then
+        Fail(ST_FAULT, "HTTP " .. code .. " from " .. API_PATH .. "/devices")
+        done(false)
+      else
+        local data = DecodeJson(body)
+        if not data then
+          Fail(ST_COMPROMISED, "UISP returned an unreadable device list")
+          done(false)
+          return
+        end
+        local list, byKey = {}, {}
+        for _, d in ipairs(data) do
+          local rec = NormalizeDevice(d)
+          if rec and not byKey[rec.key] then
+            byKey[rec.key] = rec
+            table.insert(list, rec)
+          end
+        end
+        table.sort(list, function(a, b) return a.name:lower() < b.name:lower() end)
+        Devices, DeviceByKey = list, byKey
+        Log(1, "Device list:", #list, "devices")
+        done(true)
+      end
+    end)
+  end
+
+  function NormalizeDevice(d)
+    if type(d) ~= "table" then return nil end
+    local idn = Val(d.identification) or {}
+    local ov = Val(d.overview) or {}
+    local site = Val(idn.site) or {}
+    local mac = Str(idn.mac)
+    mac = mac and NormMac(mac) or ""
+    local id = Str(idn.id) or ""
+    local rec = {
+      id       = id,
+      mac      = mac,
+      name     = Str(idn.displayName) or Str(idn.name) or Str(idn.hostname) or (mac ~= "" and mac) or id,
+      ip       = ((Str(d.ipAddress) or Str(idn.ip) or ""):gsub("/%d+$", "")),
+      model    = Str(idn.modelName) or Str(idn.model) or "",
+      site     = Str(site.name) or "",
+      role     = Str(idn.role) or "",
+      status   = (Str(ov.status) or Str(idn.status) or "unknown"):lower(),
+      signal   = Num(ov.signal),
+      up       = Num(ov.uplinkCapacity),
+      down     = Num(ov.downlinkCapacity),
+      uptime   = Num(ov.uptime),
+      firmware = Str(idn.firmwareVersion) or "",
+      serial   = Str(idn.serialNumber) or "",
+    }
+    rec.key = (mac ~= "" and mac) or id
+    if rec.serial == "" then rec.serial = mac end   -- no serial from UISP: use the MAC
+    if rec.key == "" then return nil end
+    return rec
+  end
+
+  ---------------------------------------------------------------------------
+  -- Display
+  ---------------------------------------------------------------------------
+  function DevState(rec)
+    if not rec then
+      return { text = "Not found", status = ST_MISSING, online = false, counted = false }
+    end
+    return DEV_STATE[rec.status] or { text = rec.status, status = ST_COMPROMISED, online = false, counted = true }
+  end
+
+  function ChoiceLabel(rec)
+    return rec.name .. " (" .. (rec.mac ~= "" and rec.mac or rec.id) .. ")"
+  end
+
+  -- want may be a combo choice "Name (mac)", a bare MAC/ID, or a device name.
+  -- Searches every device (ignores Site Filter).
+  function FindDevice(want)
+    local inParens = want:match("%(([^%(%)]+)%)%s*$")
+    if inParens then want = Trim(inParens) end
+    local wm = NormMac(want)
+    local wl = want:lower()
+    if DeviceByKey[wm] then return DeviceByKey[wm] end
+    for _, rec in ipairs(Devices) do
+      if rec.id:lower() == wl then return rec end
+    end
+    for _, rec in ipairs(Devices) do
+      if rec.name:lower() == wl then return rec end
+    end
+    return nil
+  end
+
+  function CurrentSite()
+    local s = Trim(Controls.SiteFilter.String)
+    if s == "" or s == ALL_SITES then return nil end
+    return s
+  end
+
+  function FilteredDevices()
+    local site = CurrentSite()
+    if not site then return Devices end
+    local out = {}
+    for _, rec in ipairs(Devices) do
+      if rec.site == site then table.insert(out, rec) end
+    end
+    return out
+  end
+
+  -- Push the discovered device list to every Assign combo. Only .Choices is
+  -- touched; the selected .String is never changed or cleared, so a locked
+  -- device that has disappeared stays locked (and its block shows "Not found").
+  function UpdateAssignChoices(list)
+    local choices = { "" }   -- blank = auto-assign
+    for _, rec in ipairs(list) do table.insert(choices, ChoiceLabel(rec)) end
+    local sig = table.concat(choices, "\n")
+    if sig == ChoicesSig then return end
+    ChoicesSig = sig
+    for i = 1, NumDevices do
+      Controls[DevControlName("Assign", i)].Choices = choices
+    end
+  end
+
+  -- Site Filter choices; .String is never changed by the script.
+  function UpdateSiteChoices()
+    local seen, sites = {}, {}
+    for _, rec in ipairs(Devices) do
+      if rec.site ~= "" and not seen[rec.site] then
+        seen[rec.site] = true
+        table.insert(sites, rec.site)
+      end
+    end
+    table.sort(sites, function(a, b) return a:lower() < b:lower() end)
+    table.insert(sites, 1, ALL_SITES)
+    local sig = table.concat(sites, "\n")
+    if sig == SiteChoicesSig then return end
+    SiteChoicesSig = sig
+    Controls.SiteFilter.Choices = sites
+  end
+
+  function UpdateDisplay()
+    local list = FilteredDevices()
+
+    -- slot assignment: explicit "Assign" entries first, then auto-fill
+    local slotRec, slotWanted, used = {}, {}, {}
+    for i = 1, NumDevices do
+      local want = Trim(Controls[DevControlName("Assign", i)].String)
+      if want ~= "" then
+        slotWanted[i] = want
+        local rec = FindDevice(want)
+        if rec and not used[rec.key] then
+          slotRec[i] = rec
+          used[rec.key] = true
+        end
+      end
+    end
+    local cursor = 1
+    for i = 1, NumDevices do
+      if not slotWanted[i] then
+        while list[cursor] and used[list[cursor].key] do cursor = cursor + 1 end
+        if list[cursor] then
+          slotRec[i] = list[cursor]
+          used[list[cursor].key] = true
+          cursor = cursor + 1
+        end
+      end
+    end
+
+    for i = 1, NumDevices do
+      RenderSlot(i, slotRec[i], slotWanted[i])
+    end
+
+    -- system summary (filtered set)
+    local online, offline = 0, 0
+    for _, rec in ipairs(list) do
+      local st = DevState(rec)
+      if st.counted then
+        if st.online then online = online + 1 else offline = offline + 1 end
+      end
+    end
+    Controls.SystemVersion.String = SystemInfo.version or ""
+    Controls.DevicesOnline.String = online .. " / " .. (online + offline)
+    Controls.LastUpdate.String = os.date("%Y-%m-%d %H:%M:%S")
+
+    if #list == 0 then
+      SetStatus(ST_COMPROMISED, CurrentSite() and ("No devices in site " .. CurrentSite()) or "Connected - no devices reported")
+    else
+      local text = "OK - " .. Plural(online, "Device") .. " Online"
+      if offline > 0 then text = text .. ", " .. Plural(offline, "Device") .. " Offline" end
+      SetStatus(offline > 0 and ST_COMPROMISED or ST_OK, text)
+    end
+
+    UpdateAssignChoices(list)
+    UpdateSiteChoices()
+    if #list > NumDevices then
+      Log(1, string.format("%d devices found but only %d status blocks defined", #list, NumDevices))
+    end
+  end
+
+  function RenderSlot(i, rec, wanted)
+    if not rec then
+      ClearSlot(i)
+      if wanted then
+        SetSlotStatus(i, ST_MISSING, "Not found: " .. wanted)
+      else
+        SetSlotStatus(i, ST_NOTPRESENT, "Unused")
+      end
+      return
+    end
+
+    SlotRecs[i] = rec
+    local state = DevState(rec)
+    local cap = ""
+    if rec.up or rec.down then cap = Mbps(rec.up) .. " / " .. Mbps(rec.down) .. " Mbps" end
+
+    local values = {
+      Name     = rec.name,
+      MAC      = rec.mac,
+      IP       = rec.ip,
+      Model    = rec.model,
+      Site     = rec.site,
+      Signal   = rec.signal and string.format("%d dBm", math.floor(rec.signal + 0.5)) or "",
+      Capacity = cap,
+      Uptime   = (state.online and FormatUptime(rec.uptime)) or "--",
+      Firmware = rec.firmware,
+    }
+    for _, f in ipairs(DevTextFields) do
+      Controls[DevControlName(f.key, i)].String = values[f.key] or ""
+    end
+    Controls[DevControlName("Online", i)].Boolean = state.online
+
+    if state.online then
+      local parts = {}
+      if rec.signal then table.insert(parts, "Signal " .. values.Signal) end
+      if rec.up or rec.down then
+        table.insert(parts, "Up " .. Mbps(rec.up) .. " / Down " .. Mbps(rec.down) .. " Mbps")
+      end
+      SetSlotStatus(i, state.status, #parts > 0 and ("OK - " .. table.concat(parts, ", ")) or "OK")
+    else
+      SetSlotStatus(i, state.status, state.text)
+    end
+  end
+
+  ---------------------------------------------------------------------------
+  -- Monitoring Proxies (named components)
+  ---------------------------------------------------------------------------
+  function ComponentExists(name)
+    if not name or name == "" then return false end
+    for _, ctl in ipairs(Component.GetComponents()) do
+      if name == ctl.Name then return true end
+    end
+    return false
+  end
+
+  function UpdateProxyChoices()
+    local list = {}
+    -- Two loops, per the reference script: walk every component, then walk
+    -- each component's fields to find its Type.
+    for _, ctl in pairs(Component.GetComponents()) do
+      for a, b in pairs(ctl) do
+        if a == "Type" then
+          Log(2, "component:", ctl.Name, "type:", b)
+          if b == PROXY_TYPE then
+            table.insert(list, ctl.Name)
+          end
+        end
+      end
+    end
+    table.sort(list, function(a, b) return a:lower() < b:lower() end)
+    table.insert(list, 1, "")   -- blank = no proxy
+    for i = 1, NumDevices do
+      Controls[DevControlName("Proxy", i)].Choices = list
+    end
+    Log(1, "Monitoring proxies found:", #list - 1)
+  end
+
+  -- (Re)bind block i to its selected proxy; .String is never changed here.
+  function BindProxy(i)
+    local name = Trim(Controls[DevControlName("Proxy", i)].String)
+    ProxyRefs[i] = nil
+    if name == "" then return end
+    if ComponentExists(name) then
+      ProxyRefs[i] = Component.New(name)
+      Log(1, "Device " .. i .. " -> proxy " .. name)
+    else
+      Log(1, "Device " .. i .. ": proxy '" .. name .. "' is not in the design")
+    end
+  end
+
+  function SetProxyControl(comp, ctlName, value, str)
+    local ok, err = pcall(function()
+      local c = comp[ctlName]
+      if not c then return end
+      if value ~= nil then c.Value = value end
+      if str ~= nil then c.String = str end
+    end)
+    if not ok then Log(1, "Proxy control '" .. ctlName .. "':", err) end
+  end
+
+  -- Push block i's device + status to its proxy
+  function PushProxy(i)
+    local comp = ProxyRefs[i]
+    if not comp then return end
+    local rec = SlotRecs[i] or {}
+    local st = Controls[DevControlName("Status", i)]
+    SetProxyControl(comp, "firmware", nil, rec.firmware or "")
+    SetProxyControl(comp, "manufacturer", nil, MANUFACTURER)
+    SetProxyControl(comp, "model", nil, rec.model or "")
+    SetProxyControl(comp, "serial.number", nil, rec.serial or "")
+    SetProxyControl(comp, "type", nil, DEVICE_TYPE)
+    SetProxyControl(comp, "status", st.Value, st.String)
+  end
+
+  ---------------------------------------------------------------------------
+  -- Timer / event handlers
+  ---------------------------------------------------------------------------
+  function PollIntervalSeconds()
+    local v = math.floor(Controls.PollInterval.Value)
+    if v < 5 then v = 5 end
+    return v
+  end
+
+  function StartPolling()
+    PollTimer:Stop()
+    if Controls.Enable.Boolean then
+      PollTimer:Start(PollIntervalSeconds())
+    end
+  end
+
+  function Reconnect()
+    Devices, DeviceByKey, SystemInfo = {}, {}, {}
+    HaveData = false
+    if Controls.Enable.Boolean then
+      Connect()
+    end
+    StartPolling()
+  end
+
+  PollTimer.EventHandler = function()
+    Poll()
+  end
+
+  Controls.Enable.EventHandler = function(ctl)
+    if ctl.Boolean then
+      Reconnect()
+    else
+      PollTimer:Stop()
+      SessionGen = SessionGen + 1
+      Busy = false
+      BaseUrl = nil
+      SetStatus(ST_NOTPRESENT, "Disabled")
+      MarkAllSlots(ST_NOTPRESENT, "Disabled")
+    end
+  end
+
+  Controls.IPAddress.EventHandler = function() Reconnect() end
+
+  Controls.APIToken.EventHandler = function(ctl)
+    local entered = Trim(ctl.String)
+    if entered ~= "" and entered:match("^%*+$") then
+      ctl.String = StoredToken.String:gsub(".", "*")   -- untouched mask; keep stored secret
+      return
+    end
+    StoredToken.String = entered                       -- store the secret
+    ctl.String = entered:gsub(".", "*")                -- obfuscate it for the user
+    Reconnect()
+  end
+
+  Controls.SiteFilter.EventHandler = function()
+    if HaveData then UpdateDisplay() end
+  end
+
+  Controls.PollInterval.EventHandler = function() StartPolling() end
+
+  Controls.Refresh.EventHandler = function()
+    PollCount = 0          -- force version re-read
+    Poll()
+  end
+
+  for i = 1, NumDevices do
+    Controls[DevControlName("Assign", i)].EventHandler = function()
+      if HaveData then UpdateDisplay() end
+    end
+    Controls[DevControlName("Proxy", i)].EventHandler = function()
+      BindProxy(i)
+      PushProxy(i)
+    end
+  end
+
+  ---------------------------------------------------------------------------
+  -- Init
+  ---------------------------------------------------------------------------
+  function Init()
+    UpdateProxyChoices()
+    for i = 1, NumDevices do BindProxy(i) end
+    Controls.APIToken.String = StoredToken.String:gsub(".", "*")   -- show a secret is stored
+    for i = 1, NumDevices do ClearSlot(i) end
+    if Controls.Enable.Boolean then
+      MarkAllSlots(ST_INIT, "Waiting for UISP")
+      Reconnect()
+    else
+      SetStatus(ST_NOTPRESENT, "Disabled")
+      MarkAllSlots(ST_NOTPRESENT, "Disabled")
+    end
+  end
+
+  Init()
+end

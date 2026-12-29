@@ -1,0 +1,1108 @@
+--[[
+  Ruckus Unleashed AP Monitor - Q-SYS Plugin
+  ------------------------------------------------------------------------------
+  Polls a RUCKUS Unleashed master (tested against the 200.15.x AJAX interface)
+  and reports per-access-point status.
+
+  Transport: HTTPS to the Unleashed web management AJAX API (the same XML
+  interface the Unleashed web UI, RUCKUS's Postman collection and aioruckus use).
+
+    1. GET  https://<ip>/                         -> 302 to login page (member APs
+                                                      redirect to the master)
+    2. GET  /admin/login.jsp?username&password&ok -> 302 + -ejs-session- cookie
+                                                      (+ HTTP_X_CSRF_TOKEN header)
+    3. GET  /admin/_csrfTokenVar.jsp              -> CSRF token (older firmware)
+    4. POST /admin/_conf.jsp    getconf ap-list   -> every configured/approved AP
+    5. POST /admin/_cmdstat.jsp getstat stamgr ap -> live status of joined APs
+    6. POST /admin/_cmdstat.jsp getstat system    -> controller name / firmware
+
+  A session that has expired answers AJAX posts with a 302 back to the login
+  page; the plugin detects that and logs in again automatically.
+
+  Property "Number of Access Points" sets how many AP status blocks are built.
+  Each block can be pinned to a specific AP by entering its MAC or device name
+  with the block's "Assign" combo box (choices = every AP the controller knows);
+  blank blocks auto-fill (sorted by AP name).
+
+  Each block also has a "Proxy" combo box listing every Q-SYS Monitoring Proxy
+  in the design (components of Type "monitoring_proxy", reached as named
+  components). The block's AP is pushed to the chosen proxy:
+    firmware, manufacturer ("RUCKUS"), model, serial.number (AP serial, or
+    the MAC when none is reported), status (Value + String, same as the
+    block's Status), type ("Network").
+  A selected proxy that isn't in the design is kept, never cleared.
+
+  The password is kept in a hidden Custom Controls text edit (SecretStorage)
+  per QSC's "Storing Secrets in Plugins" example; the visible field shows *'s.
+
+  v1.0.2 - Per-AP Monitoring Proxy association (Proxy combo box), ported from
+           the UISP Device Monitor.
+  v1.0.1 - Assign is a combo box of discovered APs; per-AP status "OK - # Clients";
+           overall status summary; masked password storage.
+  v1.0.0 - Initial release.
+
+  Coding rules followed: no top-level locals (globals only at file scope),
+  locals only inside functions. Script-side control writes do not fire
+  EventHandlers, so there are no re-entrancy guards.
+]]
+
+PluginInfo = {
+  Name = "Ruckus~Unleashed AP Monitor",
+  Version = "1.0.2",
+  BuildVersion = "1.0.2.0",
+  Id = "7c1d4b3e-2f6a-4e8b-9a51-3d0c8e6f2b17",
+  Author = "Kevin",
+  Description = "Monitors RUCKUS Unleashed (200.15.x) access point status via the Unleashed HTTPS AJAX API.",
+}
+
+-- Shared design-time / run-time definitions -----------------------------------
+
+PageNames = { "Setup", "Access Points" }
+
+-- Per-AP read-only text fields, in display order (key -> control "AP<key>_<n>")
+APTextFields = {
+  { key = "Name",     label = "Name",       w = 130 },
+  { key = "MAC",      label = "MAC",        w = 112 },
+  { key = "IP",       label = "IP Address", w = 98  },
+  { key = "Model",    label = "Model",      w = 62  },
+  { key = "Clients",  label = "Clients",    w = 46  },
+  { key = "Uptime",   label = "Uptime",     w = 92  },
+  { key = "Firmware", label = "Firmware",   w = 104 },
+  { key = "Serial",   label = "Serial",     w = 98  },
+}
+
+function APControlName(key, i)
+  return "AP" .. key .. "_" .. i
+end
+
+function GetColor(props)
+  return { 255, 121, 0 }
+end
+
+function GetPrettyName(props)
+  return "Ruckus Unleashed\nAP Monitor v" .. PluginInfo.Version
+end
+
+function GetPages(props)
+  local pages = {}
+  for ix, name in ipairs(PageNames) do
+    table.insert(pages, { name = PageNames[ix] })
+  end
+  return pages
+end
+
+function GetProperties()
+  return {
+    { Name = "Number of Access Points", Type = "integer", Min = 1, Max = 64, Value = 4 },
+    { Name = "Debug Print", Type = "enum", Choices = { "None", "Basic", "Verbose" }, Value = "None" },
+  }
+end
+
+function GetControls(props)
+  local n = props["Number of Access Points"].Value
+  local ctls = {
+    { Name = "IPAddress",     ControlType = "Text", UserPin = true, PinStyle = "Both" },
+    { Name = "Username",      ControlType = "Text", UserPin = true, PinStyle = "Input" },
+    { Name = "Password",      ControlType = "Text", UserPin = true, PinStyle = "Input" },
+    { Name = "PollInterval",  ControlType = "Knob", ControlUnit = "Integer", Min = 5, Max = 300, UserPin = true, PinStyle = "Both" },
+    { Name = "Enable",        ControlType = "Button", ButtonType = "Toggle", UserPin = true, PinStyle = "Both" },
+    { Name = "Refresh",       ControlType = "Button", ButtonType = "Trigger", UserPin = true, PinStyle = "Input" },
+    { Name = "Status",        ControlType = "Indicator", IndicatorType = "Status", UserPin = true, PinStyle = "Output" },
+    { Name = "SystemName",    ControlType = "Indicator", IndicatorType = "Text", UserPin = true, PinStyle = "Output" },
+    { Name = "SystemVersion", ControlType = "Indicator", IndicatorType = "Text", UserPin = true, PinStyle = "Output" },
+    { Name = "APsOnline",     ControlType = "Indicator", IndicatorType = "Text", UserPin = true, PinStyle = "Output" },
+    { Name = "TotalClients",  ControlType = "Indicator", IndicatorType = "Text", UserPin = true, PinStyle = "Output" },
+    { Name = "LastUpdate",    ControlType = "Indicator", IndicatorType = "Text", UserPin = true, PinStyle = "Output" },
+  }
+  for i = 1, n do
+    table.insert(ctls, { Name = APControlName("Status", i), ControlType = "Indicator", IndicatorType = "Status", UserPin = true, PinStyle = "Output" })
+    table.insert(ctls, { Name = APControlName("Online", i), ControlType = "Indicator", IndicatorType = "Led", UserPin = true, PinStyle = "Output" })
+    for _, f in ipairs(APTextFields) do
+      table.insert(ctls, { Name = APControlName(f.key, i), ControlType = "Indicator", IndicatorType = "Text", UserPin = true, PinStyle = "Output" })
+    end
+    table.insert(ctls, { Name = APControlName("Assign", i), ControlType = "Text", UserPin = true, PinStyle = "Input" })
+    table.insert(ctls, { Name = APControlName("Proxy", i), ControlType = "Text", UserPin = true, PinStyle = "Input" })
+  end
+  return ctls
+end
+
+function GetControlLayout(props)
+  local layout, graphics = {}, {}
+  local n = props["Number of Access Points"].Value
+  local page = PageNames[props["page_index"].Value]
+
+  if page == "Setup" then
+    -- Connection group
+    table.insert(graphics, { Type = "GroupBox", Text = "Connection", Fill = { 236, 236, 236 }, StrokeWidth = 1, CornerRadius = 6, HTextAlign = "Left", Position = { 0, 0 }, Size = { 340, 200 } })
+    local rows = {
+      { "IP Address (Master)", "IPAddress" },
+      { "Username", "Username" },
+      { "Password", "Password" },
+      { "Poll Interval (s)", "PollInterval" },
+    }
+    for r, row in ipairs(rows) do
+      local y = 26 + (r - 1) * 24
+      table.insert(graphics, { Type = "Text", Text = row[1], Position = { 8, y }, Size = { 124, 18 }, FontSize = 12, HTextAlign = "Right" })
+      layout[row[2]] = { PrettyName = "Connection~" .. row[1], Style = "Text", Position = { 138, y }, Size = { 192, 18 }, FontSize = 12, Color = { 255, 255, 255 } }
+    end
+    layout["Enable"]  = { PrettyName = "Connection~Enable",  Style = "Button", ButtonStyle = "Toggle",  Legend = "Enable",      Position = { 138, 124 }, Size = { 94, 22 }, FontSize = 12, Color = { 0, 170, 80 } }
+    layout["Refresh"] = { PrettyName = "Connection~Refresh", Style = "Button", ButtonStyle = "Trigger", Legend = "Refresh Now", Position = { 236, 124 }, Size = { 94, 22 }, FontSize = 12 }
+    layout["Status"]  = { PrettyName = "Status", Style = "Text", Position = { 10, 154 }, Size = { 320, 36 }, FontSize = 12 }
+
+    -- System group
+    table.insert(graphics, { Type = "GroupBox", Text = "Unleashed System", Fill = { 236, 236, 236 }, StrokeWidth = 1, CornerRadius = 6, HTextAlign = "Left", Position = { 0, 208 }, Size = { 340, 150 } })
+    local srows = {
+      { "System Name", "SystemName" },
+      { "Firmware", "SystemVersion" },
+      { "APs Online", "APsOnline" },
+      { "Total Clients", "TotalClients" },
+      { "Last Update", "LastUpdate" },
+    }
+    for r, row in ipairs(srows) do
+      local y = 232 + (r - 1) * 24
+      table.insert(graphics, { Type = "Text", Text = row[1], Position = { 8, y }, Size = { 124, 18 }, FontSize = 12, HTextAlign = "Right" })
+      layout[row[2]] = { PrettyName = "System~" .. row[1], Style = "Text", Position = { 138, y }, Size = { 192, 18 }, FontSize = 12 }
+    end
+
+  elseif page == "Access Points" then
+    local rowH, rowStep, top = 18, 20, 44
+    local cols = { { key = "Status", label = "Status", w = 130 }, { key = "Online", label = "", w = 18 } }
+    for _, f in ipairs(APTextFields) do table.insert(cols, f) end
+    table.insert(cols, { key = "Assign", label = "Assign", w = 130 })
+    table.insert(cols, { key = "Proxy", label = "Proxy", w = 130 })
+
+    local totalW = 34
+    for _, c in ipairs(cols) do totalW = totalW + c.w + 4 end
+
+    table.insert(graphics, { Type = "GroupBox", Text = "Access Points (" .. n .. ")", Fill = { 236, 236, 236 }, StrokeWidth = 1, CornerRadius = 6, HTextAlign = "Left", Position = { 0, 0 }, Size = { totalW + 6, top + n * rowStep + 8 } })
+
+    -- column headers
+    local x = 34
+    for _, c in ipairs(cols) do
+      if c.label ~= "" then
+        table.insert(graphics, { Type = "Text", Text = c.label, Position = { x, 22 }, Size = { c.w, 18 }, FontSize = 11, FontStyle = "Bold", HTextAlign = "Center" })
+      end
+      x = x + c.w + 4
+    end
+
+    -- one status block (row) per AP
+    for i = 1, n do
+      local y = top + (i - 1) * rowStep
+      table.insert(graphics, { Type = "Text", Text = tostring(i), Position = { 6, y }, Size = { 24, rowH }, FontSize = 11, HTextAlign = "Right" })
+      x = 34
+      for _, c in ipairs(cols) do
+        local name = APControlName(c.key, i)
+        local pretty = "AP " .. i .. "~" .. (c.label ~= "" and c.label or "Online")
+        if c.key == "Online" then
+          layout[name] = { PrettyName = pretty, Style = "Led", Position = { x + 1, y + 1 }, Size = { 16, 16 }, Color = { 0, 200, 0 } }
+        elseif c.key == "Assign" or c.key == "Proxy" then
+          layout[name] = { PrettyName = "AP " .. i .. "~" .. c.key, Style = "ComboBox", Position = { x, y }, Size = { c.w, rowH }, FontSize = 11, Color = { 255, 255, 255 } }
+        else
+          layout[name] = { PrettyName = pretty, Style = "Text", Position = { x, y }, Size = { c.w, rowH }, FontSize = 11 }
+        end
+        x = x + c.w + 4
+      end
+    end
+  end
+
+  return layout, graphics
+end
+
+-- Hidden storage for the password (QSC "Storing Secrets in Plugins" pattern):
+-- persists with the design, isn't user-facing, only this plugin can read it.
+function GetComponents(props)
+  return {
+    {
+      Name = "SecretStorage",
+      Type = "custom_controls",
+      Properties = {
+        type_1 = 13,   -- Text Edit
+        count_1 = 1,   -- SecretStorage["text.1"]
+      },
+    },
+  }
+end
+
+-- =============================================================================
+-- Runtime
+-- =============================================================================
+if Controls then
+
+  NumAPs = Properties["Number of Access Points"].Value
+  DebugLevel = ({ None = 0, Basic = 1, Verbose = 2 })[Properties["Debug Print"].Value] or 0
+
+  HTTP_TIMEOUT = 10        -- seconds per HTTP request
+  CONF_EVERY = 10          -- re-read AP config list + system info every N polls
+
+  ST_OK, ST_COMPROMISED, ST_FAULT, ST_NOTPRESENT, ST_MISSING, ST_INIT = 0, 1, 2, 3, 4, 5
+
+  -- Unleashed/ZD AP connection states (matches ZD MIB enum: disconnected(0),
+  -- connected(1), approvalPending(2), upgradingFirmware(3), provisioning(4))
+  AP_STATE = {
+    ["0"] = { text = "Disconnected",       status = ST_FAULT,       online = false },
+    ["1"] = { text = "Connected",          status = ST_OK,          online = true  },
+    ["2"] = { text = "Approval Pending",   status = ST_COMPROMISED, online = false },
+    ["3"] = { text = "Upgrading Firmware", status = ST_INIT,        online = false },
+    ["4"] = { text = "Provisioning",       status = ST_INIT,        online = false },
+  }
+
+  SessionGen = 0           -- bumps on every (re)connect; stale HTTP callbacks are ignored
+  Session = { cookies = {}, csrf = nil, loginUrl = nil, base = nil, loggedIn = false }
+  Busy = false
+  PollCount = 0
+  ExpiryStreak = 0
+  ConfiguredAPs = {}       -- ordered list of AP config tables (from ap-list)
+  ConfigByMac = {}
+  StatsByMac = {}
+  SystemInfo = {}
+  HaveData = false
+  PollTimer = Timer.New()
+  ChoicesSig = nil          -- signature of the last Assign choice list pushed
+  StoredPassword = SecretStorage["text.1"]
+  PROXY_TYPE = "monitoring_proxy"   -- Monitoring Proxy component type (as reported by the Core)
+  MANUFACTURER = "RUCKUS"
+  DEVICE_TYPE = "Network"
+  SlotRecs = {}            -- AP info currently shown in each block (for its proxy)
+  ProxyRefs = {}           -- Component.New() reference per block (nil = none)
+
+  ---------------------------------------------------------------------------
+  -- Utilities
+  ---------------------------------------------------------------------------
+  function Log(level, ...)
+    if DebugLevel >= level then
+      local parts = {}
+      for _, v in ipairs({ ... }) do table.insert(parts, tostring(v)) end
+      print("[RuckusUnleashed] " .. table.concat(parts, " "))
+    end
+  end
+
+  function Trim(s)
+    return ((s or ""):gsub("^%s+", ""):gsub("%s+$", ""))
+  end
+
+  function UrlEncode(s)
+    return (tostring(s):gsub("[^%w%-%._~]", function(c)
+      return string.format("%%%02X", string.byte(c))
+    end))
+  end
+
+  function XmlUnescape(s)
+    s = s:gsub("&lt;", "<"):gsub("&gt;", ">"):gsub("&quot;", '"'):gsub("&apos;", "'")
+    s = s:gsub("&#x(%x+);", function(h) return utf8 and utf8.char(tonumber(h, 16)) or "?" end)
+    s = s:gsub("&#(%d+);", function(d) return utf8 and utf8.char(tonumber(d)) or "?" end)
+    return (s:gsub("&amp;", "&"))
+  end
+
+  function ParseAttrs(s)
+    local t = {}
+    for k, _, v in s:gmatch("([%w_:%.%-]+)%s*=%s*(['\"])(.-)%2") do
+      t[k] = XmlUnescape(v)
+    end
+    return t
+  end
+
+  function NormMac(mac)
+    local h = (mac or ""):lower():gsub("[^%x]", "")
+    if #h ~= 12 then return (mac or ""):lower() end
+    return (h:gsub("(%x%x)", "%1:"):sub(1, 17))
+  end
+
+  function FormatUptime(sec)
+    sec = tonumber(sec)
+    if not sec or sec <= 0 then return "--" end
+    sec = math.floor(sec)
+    local d = sec // 86400
+    local h = (sec % 86400) // 3600
+    local m = (sec % 3600) // 60
+    local s = sec % 60
+    if d > 0 then return string.format("%dd %02d:%02d:%02d", d, h, m, s) end
+    return string.format("%02d:%02d:%02d", h, m, s)
+  end
+
+  -- Header helpers (case-insensitive; tolerate table values or "Name: value" lists)
+  function HeaderValues(headers, name)
+    local out = {}
+    name = name:lower()
+    for k, v in pairs(headers or {}) do
+      if type(k) == "string" and k:lower() == name then
+        if type(v) == "table" then
+          for _, x in ipairs(v) do table.insert(out, tostring(x)) end
+        else
+          table.insert(out, tostring(v))
+        end
+      elseif type(k) == "number" and type(v) == "string" then
+        local hn, hv = v:match("^%s*([^:]+):%s*(.*)$")
+        if hn and hn:lower() == name then table.insert(out, hv) end
+      end
+    end
+    return out
+  end
+
+  function FirstHeader(headers, name)
+    return HeaderValues(headers, name)[1]
+  end
+
+  COOKIE_ATTRS = { path = true, domain = true, expires = true, ["max-age"] = true, samesite = true, secure = true, httponly = true }
+
+  -- Ordered list of {name, value} for every Set-Cookie in a response. Q-SYS
+  -- HttpClient follows redirects itself, so one response can carry cookies from
+  -- several hops of a redirect chain.
+  function CookieList(headers)
+    local out = {}
+    for _, sc in ipairs(HeaderValues(headers, "set-cookie")) do
+      for k, v in sc:gmatch("([%w%-_%.]+)=([^;,]*)") do
+        if not COOKIE_ATTRS[k:lower()] then
+          table.insert(out, { name = k, value = v })
+        end
+      end
+    end
+    return out
+  end
+
+  function StoreCookies(headers)
+    for _, c in ipairs(CookieList(headers)) do
+      Session.cookies[c.name] = c.value
+      Log(2, "cookie set:", c.name)
+    end
+  end
+
+  function DumpHeaders(headers)
+    if DebugLevel < 2 then return end
+    for k, v in pairs(headers or {}) do
+      if type(v) == "table" then
+        for _, x in ipairs(v) do print("   hdr " .. tostring(k) .. ": " .. tostring(x)) end
+      else
+        print("   hdr " .. tostring(k) .. ": " .. tostring(v))
+      end
+    end
+  end
+
+  function CookieHeader()
+    local parts = {}
+    for k, v in pairs(Session.cookies) do table.insert(parts, k .. "=" .. v) end
+    return table.concat(parts, "; ")
+  end
+
+  function ResolveUrl(base, loc)
+    loc = Trim(loc)
+    if loc:match("^https?://") then return loc end
+    local origin = base:match("^(https?://[^/]+)") or base
+    if loc:sub(1, 1) == "/" then return origin .. loc end
+    return (base:match("^(.*/)") or (origin .. "/")) .. loc
+  end
+
+  ---------------------------------------------------------------------------
+  -- Status helpers
+  ---------------------------------------------------------------------------
+  function SetStatus(code, text)
+    Controls.Status.Value = code
+    Controls.Status.String = text or ""
+    Log(1, "Status:", code, text)
+  end
+
+  function SetSlotStatus(i, code, text)
+    local c = Controls[APControlName("Status", i)]
+    c.Value = code
+    c.String = text or ""
+    PushProxy(i)
+  end
+
+  function ClearSlot(i)
+    SlotRecs[i] = nil
+    for _, f in ipairs(APTextFields) do
+      Controls[APControlName(f.key, i)].String = ""
+    end
+    Controls[APControlName("Online", i)].Boolean = false
+  end
+
+  function MarkAllSlots(code, text)
+    for i = 1, NumAPs do
+      SetSlotStatus(i, code, text)
+      Controls[APControlName("Online", i)].Boolean = false
+    end
+  end
+
+  function Fail(code, text)
+    Busy = false
+    Session.loggedIn = false
+    SetStatus(code, text)
+    for i = 1, NumAPs do ClearSlot(i) end
+    MarkAllSlots(ST_MISSING, "No data from controller")
+  end
+
+  ---------------------------------------------------------------------------
+  -- HTTP layer
+  ---------------------------------------------------------------------------
+  function Request(method, url, data, cb, label)
+    local gen = SessionGen
+    local headers = { ["Accept"] = "*/*" }
+    local cookie = CookieHeader()
+    if cookie ~= "" then headers["Cookie"] = cookie end
+    if Session.csrf then headers["X-CSRF-Token"] = Session.csrf end
+    if method == "POST" then headers["Content-Type"] = "text/xml" end
+    Log(2, "->", method, label or url)
+
+    local args = {
+      Url = url,
+      Method = method,
+      Headers = headers,
+      Timeout = HTTP_TIMEOUT,
+      EventHandler = function(tbl, code, body, err, rheaders)
+        if gen ~= SessionGen then return end      -- stale response from an older session
+        code = tonumber(code) or 0
+        body = body or ""
+        StoreCookies(rheaders)
+        Log(2, "<-", code, label or url, #body .. " bytes", err or "")
+        DumpHeaders(rheaders)
+        if DebugLevel >= 2 and #body > 0 then print(body:sub(1, 600)) end
+        cb(code, body, err, rheaders or {})
+      end,
+    }
+    if method == "GET" then
+      HttpClient.Download(args)
+    else
+      args.Data = data or ""
+      HttpClient.Upload(args)
+    end
+  end
+
+  -- POST an AJAX request; cb(body) on success, cb(nil) on any failure.
+  function AjaxPost(page, xml, cb)
+    Request("POST", Session.base .. page, xml, function(code, body, err)
+      if code == 0 then
+        Fail(ST_MISSING, "No response from Unleashed (" .. tostring(err or "timeout") .. ")")
+        cb(nil)
+      elseif code >= 300 and code < 400 or (code == 200 and body:find("<html", 1, true) and not body:find("<ajax%-response")) then
+        -- dead session: Unleashed redirects AJAX posts to the login page
+        ExpiryStreak = ExpiryStreak + 1
+        Session.loggedIn = false
+        Log(1, "Session expired (streak " .. ExpiryStreak .. ")")
+        Busy = false
+        cb(nil)
+        if ExpiryStreak <= 2 then
+          SetStatus(ST_INIT, "Session expired - logging in again")
+          Connect()
+        else
+          Fail(ST_FAULT, "Session rejected after login - check admin account rights")
+        end
+      elseif code == 200 then
+        if Trim(body) == "" then
+          SetStatus(ST_COMPROMISED, "Unleashed returned an empty reply to " .. page)
+          Busy = false
+          cb(nil)
+        else
+          cb(body)
+        end
+      else
+        Fail(ST_FAULT, "HTTP " .. code .. " from " .. page)
+        cb(nil)
+      end
+    end, page)
+  end
+
+  ---------------------------------------------------------------------------
+  -- Login sequence
+  ---------------------------------------------------------------------------
+  function Connect()
+    local ip = Trim(Controls.IPAddress.String)
+    SessionGen = SessionGen + 1
+    Session = { cookies = {}, csrf = nil, loginUrl = nil, base = nil, loggedIn = false }
+    Busy = false
+    if not Controls.Enable.Boolean then return end
+    if ip == "" then
+      SetStatus(ST_FAULT, "Enter the Unleashed master IP address")
+      return
+    end
+    if Trim(Controls.Username.String) == "" then
+      SetStatus(ST_FAULT, "Enter an Unleashed admin username")
+      return
+    end
+    Busy = true
+    SetStatus(ST_INIT, "Locating Unleashed master...")
+    Discover("https://" .. ip .. "/", 0)
+  end
+
+  function Discover(url, hops)
+    Request("GET", url, nil, function(code, body, err, headers)
+      if code == 0 then
+        Fail(ST_MISSING, "Cannot reach " .. url .. " (" .. tostring(err or "timeout") .. ")")
+        return
+      end
+      local loc = FirstHeader(headers, "location")
+      local loginUrl
+      if code >= 300 and code < 400 and loc then
+        local nextUrl = ResolveUrl(url, loc)
+        local path = nextUrl:match("^https?://[^/]+(/.*)$") or "/"
+        if path == "/" and hops < 3 then
+          -- member AP redirecting to the master: follow once more
+          Log(1, "Redirected to master:", nextUrl)
+          Discover(nextUrl, hops + 1)
+          return
+        end
+        loginUrl = nextUrl:gsub("%?.*$", "")
+      else
+        loginUrl = (url:match("^(https?://[^/]+)") or url) .. "/admin/login.jsp"
+      end
+
+      local pageName = loginUrl:match("([^/]+)$") or ""
+      if pageName == "index.html" or pageName == "wizard.jsp" then
+        Fail(ST_COMPROMISED, "Unleashed is rebuilding or in the setup wizard")
+        return
+      end
+      Session.loginUrl = loginUrl
+      Session.base = loginUrl:match("^(.*/)")
+      Log(1, "Login URL:", Session.loginUrl)
+      Login()
+    end, "discover " .. url)
+  end
+
+  -- Login. Q-SYS HttpClient follows redirects automatically and has no cookie
+  -- jar, so a successful login (302 -> dashboard) is followed WITHOUT the new
+  -- session cookie, bounces back to the login page and ends as a 200. The HTTP
+  -- code therefore can't tell success from failure. Instead, every session
+  -- cookie seen along the redirect chain (plus the one we sent) is a candidate,
+  -- and each is proven by fetching a CSRF token and making a real AJAX probe.
+  function Login()
+    SetStatus(ST_INIT, "Logging in...")
+    local url = Session.loginUrl
+      .. "?username=" .. UrlEncode(Trim(Controls.Username.String))
+      .. "&password=" .. UrlEncode(StoredPassword.String)
+      .. "&ok=" .. UrlEncode("Log In")
+    local sent = {}
+    for k, v in pairs(Session.cookies) do sent[k] = v end
+
+    Request("GET", url, nil, function(code, body, err, headers)
+      if code == 0 then
+        Fail(ST_MISSING, "Login request failed (" .. tostring(err or "timeout") .. ")")
+        return
+      end
+
+      local list = CookieList(headers)
+      local sessName = "-ejs-session-"
+      local found = false
+      for _, c in ipairs(list) do if c.name == sessName then found = true end end
+      if not found then
+        if list[1] then sessName = list[1].name
+        else for k, _ in pairs(sent) do sessName = k break end end
+      end
+
+      local cands, seen = {}, {}
+      for _, c in ipairs(list) do
+        if c.name == sessName and c.value ~= "" and not seen[c.value] then
+          seen[c.value] = true
+          table.insert(cands, c.value)
+        end
+      end
+      if sent[sessName] and not seen[sent[sessName]] then
+        table.insert(cands, sent[sessName])   -- server may have authenticated the existing session
+      end
+
+      local hdrTok = FirstHeader(headers, "HTTP_X_CSRF_TOKEN") or FirstHeader(headers, "X-CSRF-Token")
+      if hdrTok then hdrTok = Trim(hdrTok) if hdrTok == "" then hdrTok = nil end end
+
+      Log(1, "Login HTTP " .. code .. "; " .. #cands .. " session cookie candidate(s)" .. (hdrTok and "; CSRF header present" or ""))
+      if #cands == 0 then
+        Fail(ST_FAULT, "Login failed - no session cookie returned")
+        return
+      end
+      TryCandidate(sessName, cands, 1, hdrTok)
+    end, "login " .. Session.loginUrl)     -- label keeps the password out of the log
+  end
+
+  function TryCandidate(sessName, cands, i, hdrTok)
+    if i > #cands then
+      Fail(ST_FAULT, "Login failed - check username/password")
+      return
+    end
+    Session.cookies = { [sessName] = cands[i] }
+    Session.csrf = nil
+    Log(1, "Verifying session candidate " .. i .. "/" .. #cands)
+
+    local function viaCsrfPage()
+      FetchCsrf(function(tok)
+        Session.cookies = { [sessName] = cands[i] }   -- undo any cookie a bounced request set
+        Session.csrf = tok
+        ProbeSession(function(ok)
+          if ok then LoginComplete() else TryCandidate(sessName, cands, i + 1, hdrTok) end
+        end)
+      end)
+    end
+
+    if hdrTok then
+      Session.csrf = hdrTok
+      ProbeSession(function(ok)
+        if ok then LoginComplete() else viaCsrfPage() end
+      end)
+    else
+      viaCsrfPage()
+    end
+  end
+
+  -- cb(token or nil)
+  function FetchCsrf(cb)
+    Request("GET", Session.base .. "_csrfTokenVar.jsp", nil, function(code, body)
+      local tok = nil
+      if code == 200 and not body:find("<html", 1, true) then
+        -- <script ...>var csrfToken = 'XXXXXXXXXX';</script>
+        tok = body:match("[Cc][Ss][Rr][Ff][%w_]*%s*=%s*['\"]([^'\"]+)['\"]")
+        if not tok then
+          for v in body:gmatch("=%s*['\"]([^'\"]+)['\"]") do tok = v end
+        end
+      end
+      Log(1, "CSRF page HTTP " .. code .. (tok and " - token found" or " - no token"))
+      cb(tok)
+    end, "_csrfTokenVar.jsp")
+  end
+
+  -- cb(true) if the current cookie/CSRF pair can make AJAX calls
+  function ProbeSession(cb)
+    Request("POST", Session.base .. "_cmdstat.jsp", "<ajax-request action='getstat' comp='system'><identity/></ajax-request>", function(code, body)
+      local ok = (code == 200 and body:find("<ajax%-response") ~= nil)
+      Log(1, "Session probe HTTP " .. code .. (ok and " - authenticated" or " - rejected"))
+      cb(ok)
+    end, "probe _cmdstat.jsp")
+  end
+
+  function LoginComplete()
+    Session.loggedIn = true
+    Busy = false
+    PollCount = 0
+    Log(1, "Logged in; CSRF " .. (Session.csrf and "acquired" or "not used"))
+    SetStatus(ST_INIT, "Logged in - reading access points...")
+    Poll()
+  end
+
+  function Logout()
+    if Session.loggedIn and Session.loginUrl then
+      Request("GET", Session.loginUrl .. "?logout=1", nil, function() end, "logout")
+    end
+  end
+
+  ---------------------------------------------------------------------------
+  -- Polling
+  ---------------------------------------------------------------------------
+  function Poll()
+    if not Controls.Enable.Boolean or Busy then return end
+    if not Session.loggedIn then
+      Connect()
+      return
+    end
+    Busy = true
+    local steps = {}
+    if PollCount % CONF_EVERY == 0 or #ConfiguredAPs == 0 then
+      table.insert(steps, FetchSystem)
+      table.insert(steps, FetchApList)
+    end
+    table.insert(steps, FetchApStats)
+    RunSteps(steps, 1)
+  end
+
+  function RunSteps(steps, ix)
+    if ix > #steps then
+      Busy = false
+      PollCount = PollCount + 1
+      HaveData = true
+      UpdateDisplay()
+      return
+    end
+    steps[ix](function(ok)
+      if ok then RunSteps(steps, ix + 1) else Busy = false end
+    end)
+  end
+
+  function FetchSystem(done)
+    AjaxPost("_cmdstat.jsp", "<ajax-request action='getstat' comp='system'><identity/><sysinfo/></ajax-request>", function(body)
+      if not body then done(false) return end
+      local id = body:match("<identity%s+([^>]*)>")
+      local si = body:match("<sysinfo%s+([^>]*)>")
+      if id then SystemInfo.name = ParseAttrs(id).name end
+      if si then
+        local s = ParseAttrs(si)
+        SystemInfo.version = s.version
+        SystemInfo.build = s["build-num"]
+      end
+      done(true)
+    end)
+  end
+
+  function FetchApList(done)
+    AjaxPost("_conf.jsp", "<ajax-request action='getconf' updater='ap-list.0.5' comp='ap-list'/>", function(body)
+      if not body then done(false) return end
+      local list, byMac = {}, {}
+      local seg = body:match("<ap%-list[^>]*>(.*)</ap%-list>") or body
+      for attrs in seg:gmatch("<ap%s+([^>]*)>") do
+        local a = ParseAttrs(attrs)
+        if a.mac then
+          a.mac = NormMac(a.mac)
+          if not byMac[a.mac] then
+            byMac[a.mac] = a
+            table.insert(list, a)
+          end
+        end
+      end
+      table.sort(list, function(x, y)
+        return (x.devname or x.mac):lower() < (y.devname or y.mac):lower()
+      end)
+      ConfiguredAPs, ConfigByMac = list, byMac
+      Log(1, "AP config list:", #list, "APs")
+      done(true)
+    end)
+  end
+
+  function FetchApStats(done)
+    AjaxPost("_cmdstat.jsp", "<ajax-request action='getstat' comp='stamgr' enable-gzip='0' caller='SCI'><ap LEVEL='1'/></ajax-request>", function(body)
+      if not body then done(false) return end
+      local stats = {}
+      local seg = body:match("<apstamgr%-stat[^>]*>(.*)</apstamgr%-stat>") or body
+      for attrs in seg:gmatch("<ap%s+([^>]*)>") do
+        local a = ParseAttrs(attrs)
+        if a.mac then
+          a.mac = NormMac(a.mac)
+          stats[a.mac] = a
+        end
+      end
+      StatsByMac = stats
+      ExpiryStreak = 0
+      done(true)
+    end)
+  end
+
+  ---------------------------------------------------------------------------
+  -- Display
+  ---------------------------------------------------------------------------
+  function ApDisplayName(mac)
+    local st, cfg = StatsByMac[mac], ConfigByMac[mac]
+    return (st and st.devname) or (cfg and cfg.devname) or mac
+  end
+
+  function ChoiceLabel(mac)
+    return ApDisplayName(mac) .. " (" .. mac .. ")"
+  end
+
+  -- want may be a combo choice "Name (mac)", a bare MAC, or a device name
+  function FindAp(want, macs)
+    local inParens = want:match("%(([%x:%-%.]+)%)%s*$")
+    if inParens then want = inParens end
+    local wm = NormMac(want)
+    local wl = want:lower()
+    for _, mac in ipairs(macs) do
+      if mac == wm then return mac end
+    end
+    for _, mac in ipairs(macs) do
+      if ApDisplayName(mac):lower() == wl then return mac end
+    end
+    return nil
+  end
+
+  function ApState(st)
+    if not st then
+      return { text = "Disconnected", status = ST_FAULT, online = false }
+    end
+    local key = st.state or st.status
+    if key == nil or key == "" then
+      return AP_STATE["1"]  -- present in live stats with no state attribute => joined
+    end
+    return AP_STATE[key] or { text = "State " .. tostring(key), status = ST_COMPROMISED, online = false }
+  end
+
+  function Plural(n, word)
+    return n .. " " .. word .. (n == 1 and "" or "s")
+  end
+
+  -- Push the discovered AP list to every Assign combo. Only .Choices is
+  -- touched; the selected .String is never changed or cleared, so a locked AP
+  -- that has disappeared stays locked (and its block shows "Not found").
+  function UpdateAssignChoices(macs)
+    local choices = { "" }   -- blank = auto-assign
+    local sorted = {}
+    for _, m in ipairs(macs) do table.insert(sorted, m) end
+    table.sort(sorted, function(a, b) return ApDisplayName(a):lower() < ApDisplayName(b):lower() end)
+    for _, m in ipairs(sorted) do table.insert(choices, ChoiceLabel(m)) end
+    local sig = table.concat(choices, "\n")
+    if sig == ChoicesSig then return end
+    ChoicesSig = sig
+    for i = 1, NumAPs do
+      Controls[APControlName("Assign", i)].Choices = choices
+    end
+  end
+
+  function UpdateDisplay()
+    -- every known AP: configured list first (sorted by name), then any stats-only APs
+    local macs, seen, extra = {}, {}, {}
+    for _, c in ipairs(ConfiguredAPs) do
+      table.insert(macs, c.mac)
+      seen[c.mac] = true
+    end
+    for mac, _ in pairs(StatsByMac) do
+      if not seen[mac] then table.insert(extra, mac) end
+    end
+    table.sort(extra, function(a, b) return ApDisplayName(a):lower() < ApDisplayName(b):lower() end)
+    for _, m in ipairs(extra) do table.insert(macs, m) end
+
+    -- slot assignment: explicit "Assign" entries first, then auto-fill
+    local slotMac, slotWanted, used = {}, {}, {}
+    for i = 1, NumAPs do
+      local want = Trim(Controls[APControlName("Assign", i)].String)
+      if want ~= "" then
+        slotWanted[i] = want
+        local mac = FindAp(want, macs)
+        if mac and not used[mac] then
+          slotMac[i] = mac
+          used[mac] = true
+        end
+      end
+    end
+    local cursor = 1
+    for i = 1, NumAPs do
+      if not slotWanted[i] then
+        while macs[cursor] and used[macs[cursor]] do cursor = cursor + 1 end
+        if macs[cursor] then
+          slotMac[i] = macs[cursor]
+          used[macs[cursor]] = true
+          cursor = cursor + 1
+        end
+      end
+    end
+
+    for i = 1, NumAPs do
+      RenderSlot(i, slotMac[i], slotWanted[i])
+    end
+
+    -- system summary
+    local online, clients = 0, 0
+    for _, mac in ipairs(macs) do
+      local st = StatsByMac[mac]
+      if ApState(st).online then online = online + 1 end
+      if st then clients = clients + (tonumber(st["num-sta"]) or 0) end
+    end
+    Controls.SystemName.String = SystemInfo.name or ""
+    Controls.SystemVersion.String = (SystemInfo.version or "") .. (SystemInfo.build and (" build " .. SystemInfo.build) or "")
+    Controls.APsOnline.String = online .. " / " .. #macs
+    Controls.TotalClients.String = tostring(clients)
+    Controls.LastUpdate.String = os.date("%Y-%m-%d %H:%M:%S")
+
+    local offline = #macs - online
+    if #macs == 0 then
+      SetStatus(ST_COMPROMISED, "Logged in - no access points reported")
+    else
+      local text = "OK - " .. Plural(online, "AP") .. " Online"
+      if offline > 0 then text = text .. ", " .. Plural(offline, "AP") .. " Offline" end
+      text = text .. ", " .. Plural(clients, "Total Client")
+      SetStatus(offline > 0 and ST_COMPROMISED or ST_OK, text)
+    end
+    UpdateAssignChoices(macs)
+    if #macs > NumAPs then
+      Log(1, string.format("%d APs found but only %d status blocks defined", #macs, NumAPs))
+    end
+  end
+
+  function RenderSlot(i, mac, wanted)
+    if not mac then
+      ClearSlot(i)
+      if wanted then
+        SetSlotStatus(i, ST_MISSING, "Not found: " .. wanted)
+      else
+        SetSlotStatus(i, ST_NOTPRESENT, "Unused")
+      end
+      return
+    end
+
+    local st = StatsByMac[mac]
+    local cfg = ConfigByMac[mac] or {}
+    local s = st or {}
+    local state = ApState(st)
+
+    local values = {
+      Name     = ApDisplayName(mac),
+      MAC      = mac,
+      IP       = s.ip or cfg.ip or "",
+      Model    = (s.model or cfg.model or ""):upper(),
+      Clients  = st and tostring(tonumber(s["num-sta"]) or 0) or "0",
+      Uptime   = (state.online and FormatUptime(s.uptime)) or "--",
+      Firmware = s["firmware-version"] or cfg.version or "",
+      Serial   = s["serial-number"] or cfg.serial or "",
+    }
+    for _, f in ipairs(APTextFields) do
+      Controls[APControlName(f.key, i)].String = values[f.key] or ""
+    end
+    Controls[APControlName("Online", i)].Boolean = state.online
+    SlotRecs[i] = {
+      firmware = values.Firmware,
+      model    = values.Model,
+      serial   = (values.Serial ~= "" and values.Serial) or mac,   -- no serial: use the MAC
+    }
+    if state.online then
+      local n = tonumber(s["num-sta"]) or 0
+      SetSlotStatus(i, state.status, "OK - " .. n .. (n == 1 and " Client" or " Clients"))
+    else
+      SetSlotStatus(i, state.status, state.text)
+    end
+  end
+
+  ---------------------------------------------------------------------------
+  -- Monitoring Proxies (named components)
+  ---------------------------------------------------------------------------
+  function ComponentExists(name)
+    if not name or name == "" then return false end
+    for _, ctl in ipairs(Component.GetComponents()) do
+      if name == ctl.Name then return true end
+    end
+    return false
+  end
+
+  function UpdateProxyChoices()
+    local list = {}
+    -- Two loops: walk every component, then walk each component's fields to
+    -- find its Type (a direct ctl.Type check doesn't discover proxies).
+    for _, ctl in pairs(Component.GetComponents()) do
+      for a, b in pairs(ctl) do
+        if a == "Type" then
+          Log(2, "component:", ctl.Name, "type:", b)
+          if b == PROXY_TYPE then
+            table.insert(list, ctl.Name)
+          end
+        end
+      end
+    end
+    table.sort(list, function(a, b) return a:lower() < b:lower() end)
+    table.insert(list, 1, "")   -- blank = no proxy
+    for i = 1, NumAPs do
+      Controls[APControlName("Proxy", i)].Choices = list
+    end
+    Log(1, "Monitoring proxies found:", #list - 1)
+  end
+
+  -- (Re)bind block i to its selected proxy; .String is never changed here.
+  function BindProxy(i)
+    local name = Trim(Controls[APControlName("Proxy", i)].String)
+    ProxyRefs[i] = nil
+    if name == "" then return end
+    if ComponentExists(name) then
+      ProxyRefs[i] = Component.New(name)
+      Log(1, "AP " .. i .. " -> proxy " .. name)
+    else
+      Log(1, "AP " .. i .. ": proxy '" .. name .. "' is not in the design")
+    end
+  end
+
+  function SetProxyControl(comp, ctlName, value, str)
+    local ok, err = pcall(function()
+      local c = comp[ctlName]
+      if not c then return end
+      if value ~= nil then c.Value = value end
+      if str ~= nil then c.String = str end
+    end)
+    if not ok then Log(1, "Proxy control '" .. ctlName .. "':", err) end
+  end
+
+  -- Push block i's AP + status to its proxy
+  function PushProxy(i)
+    local comp = ProxyRefs[i]
+    if not comp then return end
+    local rec = SlotRecs[i] or {}
+    local st = Controls[APControlName("Status", i)]
+    SetProxyControl(comp, "firmware", nil, rec.firmware or "")
+    SetProxyControl(comp, "manufacturer", nil, MANUFACTURER)
+    SetProxyControl(comp, "model", nil, rec.model or "")
+    SetProxyControl(comp, "serial.number", nil, rec.serial or "")
+    SetProxyControl(comp, "type", nil, DEVICE_TYPE)
+    SetProxyControl(comp, "status", st.Value, st.String)
+  end
+
+  ---------------------------------------------------------------------------
+  -- Timer / event handlers
+  ---------------------------------------------------------------------------
+  function PollIntervalSeconds()
+    local v = math.floor(Controls.PollInterval.Value)
+    if v < 5 then v = 5 end
+    return v
+  end
+
+  function StartPolling()
+    PollTimer:Stop()
+    if Controls.Enable.Boolean then
+      PollTimer:Start(PollIntervalSeconds())
+    end
+  end
+
+  function Reconnect()
+    ExpiryStreak = 0
+    ConfiguredAPs, ConfigByMac, StatsByMac, SystemInfo = {}, {}, {}, {}
+    if Controls.Enable.Boolean then
+      Connect()
+    end
+    StartPolling()
+  end
+
+  PollTimer.EventHandler = function()
+    Poll()
+  end
+
+  Controls.Enable.EventHandler = function(ctl)
+    if ctl.Boolean then
+      Reconnect()
+    else
+      PollTimer:Stop()
+      Logout()
+      SessionGen = SessionGen + 1
+      Session = { cookies = {}, csrf = nil, loginUrl = nil, base = nil, loggedIn = false }
+      Busy = false
+      SetStatus(ST_NOTPRESENT, "Disabled")
+      MarkAllSlots(ST_NOTPRESENT, "Disabled")
+    end
+  end
+
+  Controls.IPAddress.EventHandler = function() Logout(); Reconnect() end
+  Controls.Username.EventHandler = function() Logout(); Reconnect() end
+  Controls.Password.EventHandler = function(ctl)
+    local entered = ctl.String
+    if entered ~= "" and entered:match("^%*+$") then
+      ctl.String = StoredPassword.String:gsub(".", "*")   -- untouched mask; keep stored secret
+      return
+    end
+    StoredPassword.String = entered                       -- store the secret
+    ctl.String = entered:gsub(".", "*")                   -- obfuscate it for the user
+    Logout()
+    Reconnect()
+  end
+  Controls.PollInterval.EventHandler = function() StartPolling() end
+
+  Controls.Refresh.EventHandler = function()
+    PollCount = 0          -- force config + system re-read
+    Poll()
+  end
+
+  for i = 1, NumAPs do
+    Controls[APControlName("Assign", i)].EventHandler = function()
+      if HaveData then UpdateDisplay() end
+    end
+    Controls[APControlName("Proxy", i)].EventHandler = function()
+      BindProxy(i)
+      PushProxy(i)
+    end
+  end
+
+  ---------------------------------------------------------------------------
+  -- Init
+  ---------------------------------------------------------------------------
+  function Init()
+    UpdateProxyChoices()
+    for i = 1, NumAPs do BindProxy(i) end
+    -- migrate a v1.0.0 plain-text password into hidden storage
+    local legacy = Controls.Password.String
+    if StoredPassword.String == "" and legacy ~= "" and not legacy:match("^%*+$") then
+      StoredPassword.String = legacy
+    end
+    Controls.Password.String = StoredPassword.String:gsub(".", "*")   -- show a secret is stored
+    for i = 1, NumAPs do ClearSlot(i) end
+    if Controls.Enable.Boolean then
+      MarkAllSlots(ST_INIT, "Waiting for controller")
+      Reconnect()
+    else
+      SetStatus(ST_NOTPRESENT, "Disabled")
+      MarkAllSlots(ST_NOTPRESENT, "Disabled")
+    end
+  end
+
+  Init()
+end
